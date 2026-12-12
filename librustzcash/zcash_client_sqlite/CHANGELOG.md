@@ -23,6 +23,11 @@ and this library adheres to Rust's notion of
   Explicit receiver requests and recovery of pre-activation defaults are unchanged.
 
 ### Added
+- `lightwalletd-tonic-transport` feature, on by default, gating
+  `WalletDb::sync_pq_transparent_account` and
+  `WalletDb::pq_transparent_payment_for_broadcast`, which take a tonic
+  `CompactTxStreamerClient<Channel>`. Without it the crate does not enable tonic's
+  `transport` feature, so it builds for WebAssembly; the `*_with` variants remain.
 - `WalletDb::sync_pq_transparent_account_with` and
   `WalletDb::pq_transparent_payment_for_broadcast_with` run PQ transparent discovery and
   the broadcast check over any `zcash_client_backend::pq_transparent::history::PqIndex`,

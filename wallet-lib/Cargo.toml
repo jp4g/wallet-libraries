@@ -101,6 +101,7 @@ zakura = [
     "zakura-core",
     "zcash-client-backend/lightwalletd-tonic",
     "zcash-client-backend/lightwalletd-tonic-tls-webpki-roots",
+    "zcash-client-sqlite/lightwalletd-tonic-transport",
 ]
 
 ## The Zakura backend without the lightwalletd gRPC client (tonic), for consumers

@@ -473,6 +473,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "lightwalletd-tonic-transport")]
     mod discovery_tip;
     mod legacy_reservations;
 
@@ -1354,7 +1355,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "lightwalletd-tonic-transport"))]
 mod regtest;
 
 #[cfg(all(test, feature = "pczt-tests"))]

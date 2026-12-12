@@ -2,7 +2,7 @@
 //! configured NU8 activation.
 
 /// Receiver history from the configured address index.
-#[cfg(feature = "lightwalletd-tonic-transport")]
+#[cfg(feature = "lightwalletd-tonic")]
 pub mod history;
 /// Transparent-only NU8 payment proposals.
 pub mod payment;

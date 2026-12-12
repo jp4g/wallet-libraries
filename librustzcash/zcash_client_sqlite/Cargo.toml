@@ -29,10 +29,10 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 sha2.workspace = true
-tonic = { workspace = true, features = ["transport"] }
+tonic.workspace = true
 zakura-pq-keys = { path = "../../zakura/pq-keys", version = "=0.0.1" }
 zcash_address.workspace = true
-zcash_client_backend = { workspace = true, features = ["unstable-serialization", "unstable-spanning-tree", "lightwalletd-tonic-transport"] }
+zcash_client_backend = { workspace = true, features = ["unstable-serialization", "unstable-spanning-tree", "lightwalletd-tonic"] }
 zcash_keys = { workspace = true, features = ["sapling", "zip32-addresses"] }
 zcash_primitives.workspace = true
 zcash_protocol.workspace = true
@@ -126,7 +126,16 @@ zcash_address = { workspace = true, features = ["test-dependencies"] }
 zip321 = { workspace = true }
 
 [features]
-default = ["multicore"]
+default = ["multicore", "lightwalletd-tonic-transport"]
+
+## Enables the PQ transparent entry points that take a tonic
+## `CompactTxStreamerClient<Channel>`. Without it, the `*_with` variants serve the
+## index over any `PqIndex`, so the crate builds for targets tonic's transport does
+## not support, such as WebAssembly.
+lightwalletd-tonic-transport = [
+    "tonic/transport",
+    "zcash_client_backend/lightwalletd-tonic-transport",
+]
 
 ## Enables multithreading support for creating proofs and building subtrees.
 multicore = ["zcash_primitives/multicore"]

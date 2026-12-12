@@ -7,17 +7,19 @@ use std::{
     borrow::BorrowMut,
     collections::{BTreeMap, BTreeSet},
 };
-use tonic::{Status, transport::Channel};
+use tonic::Status;
+#[cfg(feature = "lightwalletd-tonic-transport")]
+use tonic::transport::Channel;
 use transparent::{
     address::{Script, TransparentAddress},
     bundle::OutPoint,
 };
 use uuid::Uuid;
+#[cfg(feature = "lightwalletd-tonic-transport")]
+use zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient;
 use zcash_client_backend::{
     pq_transparent::history::{PqIndex, PqIndexStream, check_index_with},
-    proto::service::{
-        BlockId, GetAddressUtxosArg, TxFilter, compact_tx_streamer_client::CompactTxStreamerClient,
-    },
+    proto::service::{BlockId, GetAddressUtxosArg, TxFilter},
     wallet::{LockOwner, OutputRef},
 };
 use zcash_primitives::transaction::{Transaction, builder::default_tx_expiry_delta};
@@ -150,6 +152,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
     /// Returns signed bytes after checking account discovery and funding against the same
     /// indexed block. A mined copy of this payment also qualifies for an idempotent retry.
+    #[cfg(feature = "lightwalletd-tonic-transport")]
     pub async fn pq_transparent_payment_for_broadcast(
         &mut self,
         id: Uuid,

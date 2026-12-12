@@ -12,7 +12,8 @@ and this library adheres to Rust's notion of
 - `zakura-core` feature: the Zakura backend without the lightwalletd gRPC client
   (`lightwalletd-tonic`), for consumers that supply their own network transport,
   such as WebAssembly builds. `zakura` is now `zakura-core` plus that client and
-  is otherwise unchanged.
+  is otherwise unchanged. `zakura-core` also leaves out `zakura-client-sqlite`'s
+  `lightwalletd-tonic-transport` feature, so it no longer builds tonic's transport.
 
 ## [0.2.0-alpha.1] - 2026-12-05
 

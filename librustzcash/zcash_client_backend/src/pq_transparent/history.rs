@@ -1,12 +1,15 @@
 //! Fetch the full mined history of a receiver, including outputs that were later spent.
 
+#[cfg(feature = "lightwalletd-tonic-transport")]
+use std::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    time::Duration,
 };
 
-use tonic::{Status, transport::Channel};
+use tonic::Status;
+#[cfg(feature = "lightwalletd-tonic-transport")]
+use tonic::transport::Channel;
 use transparent::bundle::OutPoint;
 use zcash_address::unified::PQ_FORMAT_0;
 use zcash_primitives::transaction::{
@@ -19,12 +22,15 @@ use zcash_protocol::{
 };
 
 use super::PqTransparentReceiver;
+#[cfg(feature = "lightwalletd-tonic-transport")]
+use crate::proto::service::{
+    ChainSpec, Empty, compact_tx_streamer_client::CompactTxStreamerClient,
+};
 use crate::proto::{
     compact_formats::CompactBlock,
     service::{
-        BlockId, BlockRange, ChainSpec, Empty, GetAddressUtxosArg, GetAddressUtxosReply,
-        LightdInfo, RawTransaction, TransparentAddressBlockFilter, TxFilter,
-        compact_tx_streamer_client::CompactTxStreamerClient,
+        BlockId, BlockRange, GetAddressUtxosArg, GetAddressUtxosReply, LightdInfo, RawTransaction,
+        TransparentAddressBlockFilter, TxFilter,
     },
 };
 
@@ -76,15 +82,18 @@ pub trait PqIndexStream<T> {
     fn message(&mut self) -> impl Future<Output = Result<Option<T>, Status>>;
 }
 
+#[cfg(feature = "lightwalletd-tonic-transport")]
 /// A tonic stream whose messages each have [`MESSAGE_DEADLINE`] to arrive.
 struct DeadlineStream<T>(tonic::Streaming<T>);
 
+#[cfg(feature = "lightwalletd-tonic-transport")]
 impl<T> PqIndexStream<T> for DeadlineStream<T> {
     async fn message(&mut self) -> Result<Option<T>, Status> {
         index_message(self.0.message()).await
     }
 }
 
+#[cfg(feature = "lightwalletd-tonic-transport")]
 /// Serves each request with the deadlines of [`index_response`] and [`index_message`].
 impl PqIndex for CompactTxStreamerClient<Channel> {
     async fn lightd_info(&mut self) -> Result<LightdInfo, Status> {
@@ -168,12 +177,15 @@ impl PqTransparentReceiver {
     }
 }
 
+#[cfg(feature = "lightwalletd-tonic-transport")]
 /// How long the index has to answer a request, including the start of a streamed answer.
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(20);
+#[cfg(feature = "lightwalletd-tonic-transport")]
 /// How long a streamed answer may go without its next message. Since the wait restarts
 /// with each message, a long history that keeps arriving is never cut off.
 const MESSAGE_DEADLINE: Duration = Duration::from_secs(30);
 
+#[cfg(feature = "lightwalletd-tonic-transport")]
 /// Awaits one answer from the index, failing with DEADLINE_EXCEEDED after
 /// [`RESPONSE_DEADLINE`], so a connection that stops answering (a dropped Tor circuit, for
 /// example) fails the read instead of holding it open. Runs on Tokio with time enabled.
@@ -183,6 +195,7 @@ pub async fn index_response<T>(
     within(RESPONSE_DEADLINE, answer).await
 }
 
+#[cfg(feature = "lightwalletd-tonic-transport")]
 /// [`index_response`] for the next message of a streamed answer, which has
 /// [`MESSAGE_DEADLINE`] to arrive.
 pub async fn index_message<T>(
@@ -191,6 +204,7 @@ pub async fn index_message<T>(
     within(MESSAGE_DEADLINE, message).await
 }
 
+#[cfg(feature = "lightwalletd-tonic-transport")]
 /// Awaits `answer`, failing with DEADLINE_EXCEEDED once `deadline` passes.
 async fn within<T>(
     deadline: Duration,
@@ -213,6 +227,7 @@ pub struct IndexedHistory {
     pub spent: BTreeMap<OutPoint, TxId>,
 }
 
+#[cfg(feature = "lightwalletd-tonic-transport")]
 /// Checks the configured index before disclosing a receiver. Older servers call
 /// both test chains "test", so distinguish them by the parent of block one.
 pub async fn check_index(
@@ -261,6 +276,7 @@ pub async fn check_index_with(
     ))
 }
 
+#[cfg(feature = "lightwalletd-tonic-transport")]
 /// Reads the receiver's mined history over `start..=tip` with the transparent address RPC, as
 /// legacy transparent discovery does. `start` is the account birthday for a full read, or the
 /// block after the last read when resuming. The caller checks this server with
@@ -397,6 +413,7 @@ pub async fn receiver_history_at_with<P: Parameters>(
     })
 }
 
+#[cfg(feature = "lightwalletd-tonic-transport")]
 /// Whether `block` is the index's block at its height.
 pub async fn indexed_block_matches(
     client: &mut CompactTxStreamerClient<Channel>,
@@ -415,6 +432,7 @@ pub async fn indexed_block_matches_with(
     Ok(indexed.height == block.height && indexed.hash == block.hash)
 }
 
+#[cfg(feature = "lightwalletd-tonic-transport")]
 /// Whether `tip` descends from `from` on the index's chain: the compact blocks after `from`
 /// link to it and to each other by `prev_hash`, and the last one is `tip`. Unlike checking
 /// `from` alone, this can't pass on a server that serves a cached block from a replaced
@@ -472,7 +490,7 @@ fn address_filter(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "lightwalletd-tonic-transport"))]
 mod tests {
     use super::*;
     use transparent::pq::ParameterSet;

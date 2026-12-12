@@ -7,6 +7,11 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- `pq_transparent::history` is available with `lightwalletd-tonic`: `PqIndex`,
+  `PqIndexStream` and the `*_with` functions no longer need `lightwalletd-tonic-transport`,
+  which still gates the `CompactTxStreamerClient<Channel>` implementation, the
+  deadline helpers and the functions that take that client.
+
 - `pq_transparent::threshold` spends post-quantum k-of-n threshold coins (ZIP 273 bodies
   over ZIP 48 Revision 1 cosigner keys) for callers that track coins themselves:
   `ThresholdAddress::derive` gives the address of a policy at an index;

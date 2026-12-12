@@ -9,18 +9,22 @@ use std::{
     collections::{BTreeSet, HashMap},
     ops::Range,
 };
-use tonic::{Code, Status, transport::Channel};
+#[cfg(feature = "lightwalletd-tonic-transport")]
+use tonic::transport::Channel;
+use tonic::{Code, Status};
 use transparent::bundle::OutPoint;
 use zakura_pq_keys::PqKeyOrigin;
 use zcash_client_backend::data_api::{
     transparent_ledger::TransparentLedgerMode, wallet::ConfirmationsPolicy,
 };
+#[cfg(feature = "lightwalletd-tonic-transport")]
+use zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient;
 use zcash_client_backend::{
     pq_transparent::history::{
         IndexedHistory, PqIndex, check_index_with, index_chain_links_with,
         indexed_block_matches_with, receiver_history_at_with,
     },
-    proto::service::{BlockId, compact_tx_streamer_client::CompactTxStreamerClient},
+    proto::service::BlockId,
 };
 use zcash_protocol::value::Zatoshis;
 
@@ -256,6 +260,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// This sends every provisioned PQ transparent address to the service, so it runs only
     /// when the handle's transparent ledger mode keeps public discovery: it refuses before
     /// any request when the mode is unset or when private retrieval is required.
+    #[cfg(feature = "lightwalletd-tonic-transport")]
     pub async fn sync_pq_transparent_account(
         &mut self,
         client: &mut CompactTxStreamerClient<Channel>,

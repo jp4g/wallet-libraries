@@ -97,11 +97,14 @@ check_mode zakura "$forbidden" \
 check_mode zakura-core "$forbidden" \
   "a crates.io original entered the Zakura core build:"
 
-# zakura-core leaves out the lightwalletd gRPC client.
+# zakura-core leaves out the lightwalletd gRPC client and tonic's transport,
+# which do not build for WebAssembly. Transport-independent PQ transparent
+# paths still use tonic's message types.
 if cargo tree --manifest-path "$repo_root/Cargo.toml" \
   --package "$facade" --no-default-features --features zakura-core \
-  --edges normal,build --prefix none --locked | grep -Eq "^tonic v"; then
-  echo "tonic entered the zakura-core build" >&2
+  --edges normal,build,features --prefix none --locked \
+  | grep -Eq '^(tonic feature "transport"|mio v)'; then
+  echo "tonic's transport entered the zakura-core build" >&2
   exit 1
 fi
 
