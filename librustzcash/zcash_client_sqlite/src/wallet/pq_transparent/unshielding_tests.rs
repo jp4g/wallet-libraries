@@ -557,13 +557,13 @@ fn oversized_ironwood_payment_leaves_excess_notes_available() {
 /// An address index served from fixed answers, as a caller with its own transport would
 /// serve [`PqIndex`]. Each `latest_block` call returns the next tip in `tips`.
 #[derive(Clone)]
-struct FakeIndex {
+pub(super) struct FakeIndex {
     chain: &'static str,
     tips: std::sync::Arc<std::sync::Mutex<Vec<BlockId>>>,
 }
 
 impl FakeIndex {
-    fn new(chain: &'static str, tips: Vec<BlockId>) -> Self {
+    pub(super) fn new(chain: &'static str, tips: Vec<BlockId>) -> Self {
         Self {
             chain,
             tips: std::sync::Arc::new(std::sync::Mutex::new(tips)),
@@ -762,6 +762,7 @@ mod tx_scoped {
                 PaymentAmount::Exact(Zatoshis::const_from_u64(AMOUNT)),
                 ConfirmationsPolicy::MIN,
                 &FeeRule::standard(),
+                crate::wallet::pq_transparent::PqSenderDiscovery::Complete,
             )
         }
 
@@ -979,6 +980,7 @@ mod tx_scoped {
             rt.block_on(db.pq_transparent_payment_for_broadcast_with_extension(
                 id,
                 &mut FakeIndex::new("regtest", vec![tip.clone(), tip.clone()]),
+                crate::wallet::pq_transparent::PqSenderDiscovery::Complete,
                 |ext, admitted| {
                     start(ext, admitted)?;
                     Err(SqliteClientError::AccountUnknown)
@@ -994,6 +996,7 @@ mod tx_scoped {
             .block_on(db.pq_transparent_payment_for_broadcast_with_extension(
                 id,
                 &mut FakeIndex::new("regtest", vec![tip.clone(), tip.clone()]),
+                crate::wallet::pq_transparent::PqSenderDiscovery::Complete,
                 |ext, admitted| {
                     start(ext, admitted)?;
                     Ok::<_, SqliteClientError>(admitted.clone())
@@ -1022,7 +1025,7 @@ mod tx_scoped {
             id,
             &tip,
             Some(generation),
-            false,
+            super::proposals::CandidateDiscovery::Complete,
             |_, _| -> Result<(), SqliteClientError> {
                 panic!("admission must fail before the extension writes")
             },
@@ -1094,9 +1097,8 @@ mod tx_scoped {
         discovery: PqSenderDiscovery,
     ) -> Result<(uuid::Uuid, QuotedPayment), SqliteClientError> {
         let account = st.test_account().unwrap().id();
-        st.wallet_mut()
-            .db_mut()
-            .propose_ironwood_payment_with_policy(
+        st.wallet_mut().db_mut().transactionally(|db| {
+            db.propose_ironwood_payment_in_tx(
                 account,
                 tip,
                 to,
@@ -1105,6 +1107,7 @@ mod tx_scoped {
                 &FeeRule::standard(),
                 discovery,
             )
+        })
     }
 
     /// Broadcast admission under the narrowed rule, writing nothing else.
@@ -1119,7 +1122,7 @@ mod tx_scoped {
         index: &'a mut FakeIndex,
     ) -> impl std::future::Future<Output = Result<Vec<u8>, SqliteClientError>> + 'a {
         async move {
-            db.pq_transparent_payment_for_broadcast_with_policy(
+            db.pq_transparent_payment_for_broadcast_with_extension(
                 id,
                 index,
                 PqSenderDiscovery::IronwoodOnly,
@@ -1243,5 +1246,139 @@ mod tx_scoped {
         // Another wallet's receiver is still payable.
         let to = external(&st);
         propose_with(&mut st, &tip, &to, PqSenderDiscovery::IronwoodOnly).unwrap();
+    }
+
+    /// Signs and stores an Ironwood-only payment to the account's key 0, which the wallet
+    /// has not provisioned, under the narrowed rule. Returns the signer for key 0.
+    fn paid_unprovisioned_key<'s>(
+        st: &mut State,
+        tip: &BlockId,
+        seed: &'s secrecy::SecretVec<u8>,
+    ) -> (uuid::Uuid, SeedPqSigner<'s>, Destination) {
+        let network = *st.network();
+        let target = tip_target(tip);
+        let mut signer = SeedPqSigner::new(&seed, &network, target).unwrap();
+        let index = |n| zakura_pq_keys::PqKeyIndex::new(n).unwrap();
+        let keys = signer
+            .keygen_public(
+                zip32::AccountId::ZERO,
+                PqKeyPolicy::first_slice(),
+                index(0)..index(1),
+            )
+            .unwrap();
+        let own = Destination::PqTransparent(
+            PqTransparentReceiver::from_provisioned_key(&network, &keys[0], target).unwrap(),
+        );
+        let (id, quote) = propose_with(st, tip, &own, PqSenderDiscovery::IronwoodOnly).unwrap();
+        sign_and_store(st, id, &quote, tip);
+        (id, signer, own)
+    }
+
+    fn key0_issued(conn: &Connection) -> bool {
+        conn.query_row(
+            "SELECT issued FROM pq_transparent_keys WHERE scope=0 AND key_index=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_key_paid_before_provisioning_is_never_issued_as_fresh() {
+        let (mut st, tip) = unprovisioned();
+        let seed = secrecy::SecretVec::new(st.test_seed().unwrap().expose_secret().clone());
+        let (id, mut signer, _) = paid_unprovisioned_key(&mut st, &tip, &seed);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let account = st.test_account().unwrap().id();
+        let db = st.wallet_mut().db_mut();
+        db.transparent_ledger_mode = None;
+        rt.block_on(narrowed_broadcast(
+            db,
+            id,
+            &mut FakeIndex::new("regtest", vec![tip.clone(), tip.clone()]),
+        ))
+        .unwrap();
+        // The wallet provisions key 0 only now.
+        super::super::tests::provision_through(db, account, &mut signer, 1);
+        assert!(key0_issued(&db.conn));
+        assert!(!matches!(
+            db.issue_pq_transparent_receiver(account).unwrap(),
+            crate::wallet::pq_transparent::IssuedReceiver::Fresh(_)
+        ));
+    }
+
+    #[test]
+    fn evidence_without_authority_admits_only_a_still_exempt_payment() {
+        let (mut st, tip) = unprovisioned();
+        let seed = secrecy::SecretVec::new(st.test_seed().unwrap().expose_secret().clone());
+        let (id, mut signer, _) = paid_unprovisioned_key(&mut st, &tip, &seed);
+        let account = st.test_account().unwrap().id();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let db = st.wallet_mut().db_mut();
+        db.transparent_ledger_mode = None;
+        let mut index = FakeIndex::new("regtest", vec![tip.clone(), tip.clone()]);
+        let (tip_seen, generation, discovery) = rt
+            .block_on(db.broadcast_evidence(id, &mut index, true))
+            .unwrap();
+        assert_eq!(generation, None);
+        assert_eq!(discovery, super::proposals::CandidateDiscovery::ExemptOnly);
+        // Another connection provisions the recipient key: the payment is no longer exempt.
+        super::super::tests::provision_through(db, account, &mut signer, 1);
+        let refused: Result<(Vec<u8>, ()), SqliteClientError> =
+            db.commit_broadcast(id, &tip_seen, generation, discovery, |_, _| {
+                panic!("a payment that lost its exemption is refused before the extension")
+            });
+        assert!(is_incomplete(refused));
+        assert_eq!(recorded_spends(&db.conn), 0);
+    }
+
+    #[test]
+    fn admission_refuses_signed_bytes_that_are_not_exactly_one_v7_transaction() {
+        let (mut st, tip) = unprovisioned();
+        let to = external(&st);
+        let (id, quote) =
+            propose_with(&mut st, &tip, &to, PqSenderDiscovery::IronwoodOnly).unwrap();
+        sign_and_store(&mut st, id, &quote, &tip);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let db = st.wallet_mut().db_mut();
+        let stored = stored_tx(&db.conn, id);
+        let set = |conn: &Connection, raw: &[u8]| {
+            conn.execute(
+                "UPDATE pq_transparent_proposals SET signed_tx=?1 WHERE id=?2",
+                rusqlite::params![raw, id],
+            )
+            .unwrap();
+        };
+        let mut trailing = stored.clone();
+        trailing.push(0);
+        let malformed = stored[..stored.len() / 2].to_vec();
+        for bad in [trailing, malformed] {
+            set(&db.conn, &bad);
+            let refused = rt.block_on(narrowed_broadcast(
+                db,
+                id,
+                &mut FakeIndex::new("regtest", vec![tip.clone(), tip.clone()]),
+            ));
+            assert!(refused.is_err());
+            assert_eq!(recorded_spends(&db.conn), 0);
+        }
+        set(&db.conn, &stored);
+        let raw = rt
+            .block_on(narrowed_broadcast(
+                db,
+                id,
+                &mut FakeIndex::new("regtest", vec![tip.clone(), tip.clone()]),
+            ))
+            .unwrap();
+        assert_eq!(raw, stored);
     }
 }

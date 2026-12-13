@@ -175,7 +175,12 @@ impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R
             };
             outputs.truncate(used);
             // A payment to one of the account's own keys keeps the full requirement.
-            if narrowed && !ironwood_only(conn, id, &quote.pczt)? {
+            let spends_notes = narrowed
+                && quote
+                    .pczt
+                    .spends_ironwood_notes()
+                    .map_err(|_| invalid("invalid Ironwood bundle"))?;
+            if narrowed && !ironwood_only(conn, id, &quote.pczt, spends_notes)? {
                 checked_discovery(conn, id, db.params, target, indexed_tip)?;
             }
             let proposal = proposals::reserve(

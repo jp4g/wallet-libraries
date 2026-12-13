@@ -94,6 +94,26 @@ pub(super) fn held_indices<P: Parameters>(
     Ok(held)
 }
 
+/// Marks as issued every key of the account that a saved payment holding its inputs at
+/// `target` pays, signed or not. Provisioning calls it, since a payment admitted under the
+/// narrowed sender-discovery rule may pay one of the account's own keys before this wallet
+/// provisions it, and the receiver it exposed must then never be issued as fresh.
+#[cfg(feature = "transaction-scoped-pq")]
+pub(super) fn issue_held_keys<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    account: i64,
+    target: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    for index in held_indices(conn, params, account, target)? {
+        conn.execute(
+            "UPDATE pq_transparent_keys SET issued=1 WHERE account_id=?1 AND scope=0 AND key_index=?2",
+            params![account, index],
+        )?;
+    }
+    Ok(())
+}
+
 /// Refuses a payment that pays a key of the account that was never issued and that another
 /// saved payment already holds: if both payments were mined, the same fresh key would be
 /// paid twice.
@@ -951,5 +971,189 @@ mod tests {
             wallet.store(id, &signed),
             Err(SqliteClientError::CorruptedData(_))
         ));
+    }
+
+    /// Signed-store and broadcast admission of a PQ transparent coin payment, inside the
+    /// caller's transaction.
+    #[cfg(all(feature = "transaction-scoped-pq", feature = "pczt-tests"))]
+    mod tx_scoped {
+        use super::*;
+        use crate::wallet::pq_transparent::{
+            PqSenderDiscovery, proposals::CandidateDiscovery, unshielding_tests::FakeIndex,
+        };
+        use zcash_client_backend::data_api::transparent_ledger::{
+            TransparentLedgerMode, TransparentLedgerWrite,
+        };
+
+        fn ext_table(wallet: &Wallet) {
+            wallet
+                .db
+                .conn
+                .execute_batch(
+                    "CREATE TABLE ext_operations (
+                     payment BLOB NOT NULL, note TEXT NOT NULL CHECK(note != 'fail'))",
+                )
+                .unwrap();
+        }
+
+        fn is_check_failure<T>(result: &Result<T, SqliteClientError>) -> bool {
+            matches!(
+                result,
+                Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(e, Some(message))))
+                    if e.code == rusqlite::ErrorCode::ConstraintViolation
+                        && message.contains("note != 'fail'")
+            )
+        }
+
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+        }
+
+        fn index(wallet: &Wallet) -> FakeIndex {
+            FakeIndex::new("regtest", vec![wallet.tip(), wallet.tip()])
+        }
+
+        #[test]
+        fn a_failed_extension_write_undoes_the_signed_store_and_key_issuance() {
+            let mut wallet = Wallet::with_coins(&[4_000_000]);
+            ext_table(&wallet);
+            // The payment pays the account's unissued key 9, which signing marks issued.
+            let recipient = Destination::PqTransparent(wallet.receiver(9));
+            let (id, payment) = wallet.propose(
+                &recipient,
+                PaymentAmount::Exact(Zatoshis::const_from_u64(1_000_000)),
+            );
+            let reply = wallet.sign(&payment);
+            let funding = wallet.funding.clone();
+            let failed: Result<(), SqliteClientError> =
+                wallet.db.transactionally_with_extension(|db, ext| {
+                    db.store_signed_pq_transparent_payment_in_tx(id, &reply, &funding)?;
+                    ext.execute(
+                        "INSERT INTO ext_operations (payment, note) VALUES (?1, 'fail')",
+                        [id],
+                    )?;
+                    Ok(())
+                });
+            assert!(is_check_failure(&failed));
+            assert!(!wallet.key_flags()[9].0);
+            let summary = wallet.db.get_pq_payment(id).unwrap().unwrap();
+            assert!(!summary.signed);
+            assert_eq!(summary.stored_signed_envelope_digest, None);
+
+            wallet
+                .db
+                .transactionally_with_extension::<_, _, SqliteClientError>(|db, ext| {
+                    db.store_signed_pq_transparent_payment_in_tx(id, &reply, &funding)?;
+                    ext.execute(
+                        "INSERT INTO ext_operations (payment, note) VALUES (?1, 'signed')",
+                        [id],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(wallet.key_flags()[9].0);
+            assert!(wallet.db.get_pq_payment(id).unwrap().unwrap().signed);
+        }
+
+        #[test]
+        fn the_narrowed_rule_does_not_exempt_a_pq_coin_payment() {
+            let mut wallet = Wallet::with_coins(&[4_000_000]);
+            let (id, payment) = wallet.draft();
+            wallet.sign_and_store(id, &payment);
+            let stored: Vec<u8> = wallet
+                .db
+                .conn
+                .query_row(
+                    "SELECT signed_tx FROM pq_transparent_proposals WHERE id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let rt = runtime();
+            let admit = |wallet: &mut Wallet| {
+                let mut index = index(wallet);
+                rt.block_on(
+                    wallet
+                        .db
+                        .pq_transparent_payment_for_broadcast_with_extension(
+                            id,
+                            &mut index,
+                            PqSenderDiscovery::IronwoodOnly,
+                            |_, _| Ok::<_, SqliteClientError>(()),
+                        ),
+                )
+            };
+            // Without public discovery authority the coin payment is refused.
+            wallet.db.transparent_ledger_mode = None;
+            assert!(matches!(
+                admit(&mut wallet),
+                Err(SqliteClientError::TransparentLedgerModeNotConfigured)
+            ));
+            wallet.db.transparent_ledger_mode = Some(TransparentLedgerMode::Public);
+            // With authority it still needs complete discovery.
+            wallet
+                .db
+                .conn
+                .execute(
+                    "UPDATE pq_transparent_keys
+                     SET scanned_start=NULL, scanned_height=NULL, scanned_hash=NULL
+                     WHERE key_index=3",
+                    [],
+                )
+                .unwrap();
+            assert!(matches!(
+                admit(&mut wallet),
+                Err(SqliteClientError::PqTransparent(
+                    PqTransparentWalletError::DiscoveryIncomplete
+                ))
+            ));
+            wallet.discovered_at(12);
+            let (raw, ()) = admit(&mut wallet).unwrap();
+            assert_eq!(raw, stored);
+        }
+
+        #[test]
+        fn a_policy_change_during_admission_refuses_the_final_commit() {
+            let mut wallet = Wallet::with_coins(&[4_000_000]);
+            ext_table(&wallet);
+            wallet.db.transparent_ledger_mode = Some(TransparentLedgerMode::Public);
+            let (id, payment) = wallet.draft();
+            wallet.sign_and_store(id, &payment);
+            let rt = runtime();
+            let mut index = index(&wallet);
+            let (tip, generation, discovery) = rt
+                .block_on(wallet.db.broadcast_evidence(id, &mut index, false))
+                .unwrap();
+            assert_eq!(discovery, CandidateDiscovery::Complete);
+            assert!(generation.is_some());
+            // Another change of the durable policy lands before the final transaction.
+            wallet
+                .db
+                .apply_transparent_policy(TransparentLedgerMode::PrivateRequired)
+                .unwrap();
+            let refused: Result<(Vec<u8>, ()), SqliteClientError> =
+                wallet
+                    .db
+                    .commit_broadcast(id, &tip, generation, discovery, |ext, _| {
+                        ext.execute(
+                            "INSERT INTO ext_operations (payment, note) VALUES (?1, 'attempt')",
+                            [id],
+                        )?;
+                        Ok(())
+                    });
+            assert!(matches!(
+                refused,
+                Err(SqliteClientError::StaleTransparentPolicy { .. })
+            ));
+            let attempts: i64 = wallet
+                .db
+                .conn
+                .query_row("SELECT count(*) FROM ext_operations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(attempts, 0);
+        }
     }
 }

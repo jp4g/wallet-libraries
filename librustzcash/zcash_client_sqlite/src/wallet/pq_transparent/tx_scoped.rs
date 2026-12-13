@@ -35,7 +35,7 @@ use zcash_protocol::{
     consensus::{BlockHeight, BranchId, Parameters},
 };
 
-use super::{coins, invalid};
+use super::{coins, invalid, proposals::CandidateDiscovery};
 use crate::{
     AccountUuid, ExtensionTransaction, SqlTransaction, WalletDb,
     error::{PqTransparentWalletError, SqliteClientError},
@@ -43,39 +43,16 @@ use crate::{
 };
 
 impl<P: Parameters + Clone, CL, R> WalletDb<SqlTransaction<'_>, &P, CL, R> {
-    /// [`WalletDb::propose_ironwood_payment`] inside the caller's wallet transaction.
+    /// [`WalletDb::propose_ironwood_payment`] inside the caller's wallet transaction, under
+    /// the sender-discovery policy `discovery`. [`PqSenderDiscovery::Complete`] admits
+    /// exactly what [`WalletDb::propose_ironwood_payment`] does.
     ///
     /// The returned proving request contains the account's full viewing key. Share it only
     /// with a trusted prover. Any error must abort the enclosing transaction; see the
     /// [module documentation](self).
     #[cfg(feature = "orchard")]
-    pub fn propose_ironwood_payment_in_tx(
-        &mut self,
-        account: AccountUuid,
-        indexed_tip: &BlockId,
-        recipient: &Destination,
-        amount: PaymentAmount,
-        confirmations: ConfirmationsPolicy,
-        rule: &FeeRule,
-    ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
-        super::notes::check_ironwood_recipient(recipient)?;
-        self.propose_ironwood_payment_within(
-            account,
-            indexed_tip,
-            recipient,
-            amount,
-            confirmations,
-            rule,
-            false,
-        )
-    }
-
-    /// [`WalletDb::propose_ironwood_payment_with_policy`] inside the caller's wallet
-    /// transaction. The returned proving request contains the account's full viewing key.
-    /// Any error must abort the enclosing transaction; see the [module documentation](self).
-    #[cfg(feature = "orchard")]
     #[allow(clippy::too_many_arguments)]
-    pub fn propose_ironwood_payment_with_policy_in_tx(
+    pub fn propose_ironwood_payment_in_tx(
         &mut self,
         account: AccountUuid,
         indexed_tip: &BlockId,
@@ -449,7 +426,7 @@ fn retained_funding<P: Parameters>(
     if let Some(raw) = indexed {
         return coins::read_funding(&raw, txid).map(Some);
     }
-    match wallet::get_transaction(conn, params, TxId::from_bytes(*txid))? {
+    match wallet::get_transaction_exact(conn, params, TxId::from_bytes(*txid))? {
         Some((_, tx)) if tx.txid().as_ref() == txid => Ok(Some(tx)),
         Some(_) => Err(invalid(
             "stored funding transaction does not match its outpoint",
@@ -474,40 +451,22 @@ pub struct PqBroadcastAdmission {
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// [`WalletDb::pq_transparent_payment_for_broadcast_with`], with its final step sharing
-    /// one wallet transaction with the caller's extension writes.
+    /// one wallet transaction with the caller's extension writes, under the sender-discovery
+    /// policy `discovery`. [`PqSenderDiscovery::Complete`] admits exactly what the method
+    /// without an extension admits.
     ///
     /// The index evidence (server info, and the tip read before and after the candidate and
     /// legacy funding checks) is gathered outside any wallet transaction by the same code as
     /// the method without an extension. Then one transaction rechecks the transparent policy
     /// generation and runs the same final candidate check, which revalidates the payment,
     /// sender discovery against the observed tip, funding, and Ironwood notes and anchor,
-    /// and records the spend and pending change. `record` then receives the extension handle
-    /// and what was admitted, for example to record a submission attempt. The signed bytes
-    /// are returned only after that transaction commits. If any step fails, `record`
-    /// included, nothing is recorded.
+    /// and records the spend and pending change. The stored signed bytes must be exactly one
+    /// NU8 v7 transaction, the identity [`PqPaymentSummary::txid`] reports. `record` then
+    /// receives the extension handle and what was admitted, for example to record a
+    /// submission attempt. The signed bytes are returned only after that transaction commits.
+    /// If any step fails, `record` included, nothing is recorded. Pass `|_, _| Ok(())` as
+    /// `record` to write nothing else.
     pub async fn pq_transparent_payment_for_broadcast_with_extension<F, A, E>(
-        &mut self,
-        id: Uuid,
-        client: &mut impl PqIndex,
-        record: F,
-    ) -> Result<(Vec<u8>, A), E>
-    where
-        F: FnOnce(&ExtensionTransaction<'_>, &PqBroadcastAdmission) -> Result<A, E>,
-        E: From<SqliteClientError> + From<rusqlite::Error>,
-    {
-        self.pq_transparent_payment_for_broadcast_with_policy(
-            id,
-            client,
-            PqSenderDiscovery::Complete,
-            record,
-        )
-        .await
-    }
-
-    /// [`Self::pq_transparent_payment_for_broadcast_with_extension`] under a sender-discovery
-    /// policy. See [`PqSenderDiscovery::IronwoodOnly`]. Pass `|_, _| Ok(())` as `record` to
-    /// write nothing else.
-    pub async fn pq_transparent_payment_for_broadcast_with_policy<F, A, E>(
         &mut self,
         id: Uuid,
         client: &mut impl PqIndex,
@@ -518,9 +477,10 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         F: FnOnce(&ExtensionTransaction<'_>, &PqBroadcastAdmission) -> Result<A, E>,
         E: From<SqliteClientError> + From<rusqlite::Error>,
     {
-        let narrowed = discovery.narrowed();
-        let (tip, generation) = self.broadcast_evidence(id, client, narrowed).await?;
-        self.commit_broadcast(id, &tip, generation, narrowed, record)
+        let (tip, generation, candidate) = self
+            .broadcast_evidence(id, client, discovery.narrowed())
+            .await?;
+        self.commit_broadcast(id, &tip, generation, candidate, record)
     }
 
     /// The final, transactional step of broadcast admission.
@@ -529,7 +489,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         id: Uuid,
         tip: &BlockId,
         generation: Option<u64>,
-        narrowed: bool,
+        discovery: CandidateDiscovery,
         record: F,
     ) -> Result<(Vec<u8>, A), E>
     where
@@ -541,17 +501,20 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             if let Some(generation) = generation {
                 super::discovery::check_public_dispatch(db.conn.0, generation)?;
             }
-            let (_, raw) = db.broadcast_candidate_within(id, tip, true, narrowed)?;
-            let tx = Transaction::read(raw.as_slice(), BranchId::Nu8)
-                .map_err(SqliteClientError::from)?;
+            let candidate = db.broadcast_candidate_within(id, tip, true, discovery)?;
+            if !candidate.exact_v7 {
+                return Err(
+                    invalid("stored signed bytes are not exactly one NU8 v7 transaction").into(),
+                );
+            }
             let admission = PqBroadcastAdmission {
                 id,
-                txid: tx.txid(),
-                tx_digest: Sha256::digest(&raw).into(),
+                txid: candidate.txid,
+                tx_digest: Sha256::digest(&candidate.raw).into(),
                 tip: tip.clone(),
             };
             let recorded = record(ext, &admission)?;
-            Ok((raw, recorded))
+            Ok((candidate.raw, recorded))
         })
     }
 }
@@ -563,48 +526,31 @@ pub enum PqSenderDiscovery {
     /// policy require.
     Complete,
     /// Complete discovery only if the payment has legacy or PQ transparent inputs, or an
-    /// output paying one of the sending account's own PQ keys. Otherwise, for a payment that
-    /// spends Ironwood notes with Ironwood change, the indexed tip is still bound to the
-    /// wallet's chain tip and the destination, note ownership, note locks and anchor are
-    /// checked as usual, but the account needs no PQ coverage, nor any PQ account state.
-    /// Broadcast admission of such a payment sends the index only server-info and
-    /// latest-block requests, so it also needs no public discovery authority.
+    /// output paying one of the sending account's own provisioned PQ keys. Otherwise, for a
+    /// payment that spends Ironwood notes with Ironwood change, the indexed tip is still bound
+    /// to the wallet's chain tip, and the destination, note ownership, note locks and anchor
+    /// are checked as usual, but the account needs no PQ coverage, nor any PQ account state.
+    ///
+    /// The tip binding compares the indexed tip with the wallet's chain tip height and, where
+    /// the wallet keeps that block, its hash. Complete discovery also compares the tip its
+    /// scan reached, so where the wallet has no block at its tip the binding is weaker; the
+    /// anchor and note checks still use the wallet's own chain.
+    ///
+    /// Broadcast admission of such a payment needs no public discovery authority: the index
+    /// receives the server-info request (which, on a test network, can read block 1 to tell
+    /// networks apart) and two latest-block requests, none naming an address, transaction or
+    /// account. If the payment is no longer exempt at the final check, for example because
+    /// the recipient key was provisioned meanwhile, admission is refused rather than continued
+    /// without that authority.
+    ///
+    /// A payment to one of the account's own keys that this wallet has not provisioned yet
+    /// cannot be recognized and counts as external. Provisioning the key later marks it issued
+    /// while a saved payment still pays it. Two such payments can both pay that key.
     IronwoodOnly,
 }
 
 impl PqSenderDiscovery {
     fn narrowed(self) -> bool {
         matches!(self, PqSenderDiscovery::IronwoodOnly)
-    }
-}
-
-impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
-    /// [`WalletDb::propose_ironwood_payment`] under a sender-discovery policy. See
-    /// [`PqSenderDiscovery::IronwoodOnly`]. The returned proving request contains the
-    /// account's full viewing key.
-    #[cfg(feature = "orchard")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn propose_ironwood_payment_with_policy(
-        &mut self,
-        account: AccountUuid,
-        indexed_tip: &BlockId,
-        recipient: &Destination,
-        amount: PaymentAmount,
-        confirmations: ConfirmationsPolicy,
-        rule: &FeeRule,
-        discovery: PqSenderDiscovery,
-    ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
-        super::notes::check_ironwood_recipient(recipient)?;
-        self.transactionally(|db| {
-            db.propose_ironwood_payment_within(
-                account,
-                indexed_tip,
-                recipient,
-                amount,
-                confirmations,
-                rule,
-                discovery.narrowed(),
-            )
-        })
     }
 }

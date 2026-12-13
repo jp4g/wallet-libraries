@@ -216,16 +216,20 @@ fn checked_tip(
 /// spends Ironwood notes only, so it has no legacy or PQ transparent inputs and no transparent
 /// change, and no output pays a key of the sending account. Paying one of the account's own
 /// keys still needs complete discovery, to keep a fresh key from being paid twice.
+///
+/// Ownership is known only for keys provisioned in this wallet. A payment to one of the
+/// account's own keys that is not provisioned yet counts as external here; provisioning that
+/// key later marks it issued while a saved payment still pays it, so it is never issued as
+/// fresh. `spends_notes` is the payment's [`pczt::v3::Pczt::spends_ironwood_notes`].
 fn ironwood_only(
     conn: &Connection,
     account: i64,
     payment: &pczt::v3::Pczt,
+    spends_notes: bool,
 ) -> Result<bool, SqliteClientError> {
     Ok(payment.transparent().inputs().is_empty()
         && payment.pq_transparent().inputs().is_empty()
-        && payment
-            .spends_ironwood_notes()
-            .map_err(|_| invalid("invalid Ironwood bundle"))?
+        && spends_notes
         && change::own_outputs(conn, account, payment)?.is_empty())
 }
 
@@ -417,6 +421,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     params![id, index, key.public_key.as_slice(), receiver.commitment().as_slice()])?;
                 if changed != 1 { return Err(PqTransparentWalletError::SignerMismatch.into()); }
             }
+            // A saved payment may already pay a key provisioned only now.
+            #[cfg(feature = "transaction-scoped-pq")]
+            change::issue_held_keys(conn, db.params, id, target)?;
             Ok(())
         })
     }

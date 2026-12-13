@@ -103,7 +103,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         id: Uuid,
         client: &mut impl PqIndex,
     ) -> Result<Vec<u8>, SqliteClientError> {
-        let (tip, generation) = self.broadcast_evidence(id, client, false).await?;
+        let (tip, generation, _) = self.broadcast_evidence(id, client, false).await?;
         // Another wallet handle may have updated the account while the RPCs were in flight.
         if let Some(generation) = generation {
             super::discovery::check_public_dispatch(self.conn.borrow(), generation)?;
@@ -114,38 +114,61 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     }
 
     /// The network part of broadcast admission, run outside any wallet transaction: the
-    /// index's tip, read before and after the candidate and legacy funding checks, and the
-    /// transparent policy generation the final check must still see.
+    /// index's tip, read before and after the candidate and legacy funding checks, the
+    /// transparent policy generation the final check must still see, and how the final check
+    /// applies sender discovery.
     ///
-    /// With `narrowed`, a payment that [`super::ironwood_only`] accepts sends the service
-    /// only server-info and latest-block requests, nothing about the account or payment, so
-    /// it needs no public discovery authority and returns no generation.
+    /// With `narrowed`, the server-info and first latest-block requests, and the local
+    /// candidate check, come first. A payment that [`super::ironwood_only`] then accepts needs
+    /// no public discovery authority: its remaining requests are the second latest-block
+    /// read. The server-info check can also read block 1 to tell test networks apart. None
+    /// of these requests names an address, transaction or account. The final check must then
+    /// find the payment still exempt. Any other payment acquires public discovery authority
+    /// before its funding requests, exactly as without `narrowed`.
     pub(super) async fn broadcast_evidence(
         &mut self,
         id: Uuid,
         client: &mut impl PqIndex,
         narrowed: bool,
-    ) -> Result<(BlockId, Option<u64>), SqliteClientError> {
-        let generation = if narrowed && self.ironwood_only_payment(id)? {
-            None
+    ) -> Result<(BlockId, Option<u64>, CandidateDiscovery), SqliteClientError> {
+        let (generation, tip, candidate) = if narrowed {
+            check_index_with(client, self.params.network_type())
+                .await
+                .map_err(index)?;
+            let tip = client.latest_block().await.map_err(index)?;
+            let candidate = self.transactionally(|db| {
+                db.broadcast_candidate_within(id, &tip, false, CandidateDiscovery::Narrowed)
+            })?;
+            let generation = if candidate.exempt {
+                None
+            } else {
+                Some(super::discovery::require_public_discovery(
+                    self.conn.borrow(),
+                    self.transparent_ledger_mode,
+                )?)
+            };
+            (generation, tip, candidate)
         } else {
-            // The funding check below sends the payment's legacy addresses and its txid to
-            // the service, so it runs only where public discovery is allowed.
-            Some(super::discovery::require_public_discovery(
+            // The funding check below sends the payment's legacy addresses and its txid to the
+            // service, so it runs only where public discovery is allowed.
+            let generation = super::discovery::require_public_discovery(
                 self.conn.borrow(),
                 self.transparent_ledger_mode,
-            )?)
+            )?;
+            check_index_with(client, self.params.network_type())
+                .await
+                .map_err(index)?;
+            let tip = client.latest_block().await.map_err(index)?;
+            let candidate = self.transactionally(|db| {
+                db.broadcast_candidate_within(id, &tip, false, CandidateDiscovery::Complete)
+            })?;
+            (Some(generation), tip, candidate)
         };
-        check_index_with(client, self.params.network_type())
-            .await
-            .map_err(index)?;
-        let tip = client.latest_block().await.map_err(index)?;
-        let (proposal, raw) =
-            self.transactionally(|db| db.broadcast_candidate_within(id, &tip, false, narrowed))?;
+        let (proposal, raw) = (&candidate.proposal, &candidate.raw);
         if !proposal.transparent().inputs().is_empty() {
-            // The narrowed rule never applies to legacy inputs.
+            // An exempt payment has no legacy inputs.
             let generation = generation.ok_or_else(|| invalid("legacy funding without policy"))?;
-            verify_legacy_funding(&self.params, client, &tip, &proposal, &raw, || {
+            verify_legacy_funding(&self.params, client, &tip, proposal, raw, || {
                 super::discovery::check_public_dispatch(self.conn.borrow(), generation)
             })
             .await?;
@@ -153,30 +176,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         if client.latest_block().await.map_err(index)? != tip {
             return Err(PqTransparentWalletError::ChainChanged.into());
         }
-        Ok((tip, generation))
-    }
-
-    /// Whether the saved, signed payment qualifies for the narrowed sender-discovery rule.
-    fn ironwood_only_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
-        self.transactionally(|db| {
-            let conn = db.conn.0;
-            let target = active_target(conn, db.params)?;
-            let Some((account, encoded)) = conn
-                .query_row(
-                    "SELECT account_id, envelope FROM pq_transparent_proposals
-                     WHERE id=?1 AND length(envelope)>0 AND signed_tx IS NOT NULL",
-                    [id],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
-                )
-                .optional()?
-            else {
-                return Ok(false);
-            };
-            match Pczt::parse(&encoded, db.params, target) {
-                Ok(proposal) => super::ironwood_only(conn, account, &proposal),
-                Err(_) => Ok(false),
-            }
-        })
+        let discovery = match (narrowed, candidate.exempt) {
+            (false, _) => CandidateDiscovery::Complete,
+            (true, true) => CandidateDiscovery::ExemptOnly,
+            (true, false) => CandidateDiscovery::Narrowed,
+        };
+        Ok((tip, generation, discovery))
     }
 
     pub(super) fn broadcast_candidate(
@@ -185,7 +190,10 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         tip: &BlockId,
         record: bool,
     ) -> Result<(Pczt, Vec<u8>), SqliteClientError> {
-        self.transactionally(|db| db.broadcast_candidate_within(id, tip, record, false))
+        let candidate = self.transactionally(|db| {
+            db.broadcast_candidate_within(id, tip, record, CandidateDiscovery::Complete)
+        })?;
+        Ok((candidate.proposal, candidate.raw))
     }
 
     /// Cancels an unsigned payment and releases its transparent outpoints and Ironwood notes.
@@ -307,15 +315,15 @@ impl<P: Parameters, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
         }
     }
 
-    /// [`Self::broadcast_candidate`] in the caller's wallet transaction, under the narrowed
-    /// sender-discovery rule when `narrowed`.
+    /// [`Self::broadcast_candidate`] in the caller's wallet transaction, applying sender
+    /// discovery as `discovery` says.
     pub(super) fn broadcast_candidate_within(
         &mut self,
         id: Uuid,
         tip: &BlockId,
         record: bool,
-        narrowed: bool,
-    ) -> Result<(Pczt, Vec<u8>), SqliteClientError> {
+        discovery: CandidateDiscovery,
+    ) -> Result<Candidate, SqliteClientError> {
         let db = self;
         {
             let conn = db.conn.0;
@@ -329,22 +337,39 @@ impl<P: Parameters, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
                 )
                 .optional()?
                 .ok_or(PqTransparentWalletError::UnknownPayment)?;
-            if !narrowed {
+            if discovery == CandidateDiscovery::Complete {
                 checked_discovery(conn, account, db.params, target, tip)?;
             }
             let proposal = Pczt::parse(&encoded, db.params, target)
                 .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
-            if narrowed {
-                if super::ironwood_only(conn, account, &proposal)? {
-                    super::checked_tip(conn, target, tip)?;
-                } else {
-                    checked_discovery(conn, account, db.params, target, tip)?;
+            // Classified once per snapshot. The complete policy keeps its original order.
+            let mut spends_notes = None;
+            let mut exempt = false;
+            if discovery != CandidateDiscovery::Complete {
+                let spends = spends_ironwood_notes(&proposal)?;
+                spends_notes = Some(spends);
+                exempt = super::ironwood_only(conn, account, &proposal, spends)?;
+                match (discovery, exempt) {
+                    (_, true) => super::checked_tip(conn, target, tip)?,
+                    (CandidateDiscovery::Narrowed, false) => {
+                        checked_discovery(conn, account, db.params, target, tip)?
+                    }
+                    // Evidence gathered without public authority admits only an exempt payment.
+                    _ => return Err(PqTransparentWalletError::DiscoveryIncomplete.into()),
                 }
             }
-            let tx = Transaction::read(raw.as_slice(), BranchId::Nu8)?;
+            let mut bytes = raw.as_slice();
+            let tx = Transaction::read(&mut bytes, BranchId::Nu8)?;
+            let exact_v7 = bytes.is_empty()
+                && tx.version() == zcash_primitives::transaction::TxVersion::V7
+                && tx.consensus_branch_id() == BranchId::Nu8;
             let txid = tx.txid();
             check_funding(conn, db.params, account, target, &proposal, Some(txid))?;
-            if spends_ironwood_notes(&proposal)? {
+            let spends_notes = match spends_notes {
+                Some(spends) => spends,
+                None => spends_ironwood_notes(&proposal)?,
+            };
+            if spends_notes {
                 #[cfg(feature = "orchard")]
                 super::notes::check_ironwood_spends(
                     conn,
@@ -360,7 +385,13 @@ impl<P: Parameters, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
                 #[cfg(not(feature = "orchard"))]
                 let _ = record;
             }
-            Ok((proposal, raw))
+            Ok(Candidate {
+                proposal,
+                raw,
+                txid,
+                exact_v7,
+                exempt,
+            })
         }
     }
 
@@ -375,6 +406,30 @@ impl<P: Parameters, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
         }
         Ok(cancelled)
     }
+}
+
+/// How a broadcast candidate check applies the sender's PQ discovery requirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CandidateDiscovery {
+    /// Complete discovery at the observed tip, as before the narrowed rule.
+    Complete,
+    /// The narrowed rule: a payment [`super::ironwood_only`] accepts needs only the bound
+    /// tip; any other payment needs complete discovery.
+    Narrowed,
+    /// Evidence was gathered without public discovery authority, so only a payment that is
+    /// still exempt is admitted.
+    ExemptOnly,
+}
+
+/// A saved, signed payment that passed a broadcast candidate check.
+pub(super) struct Candidate {
+    pub(super) proposal: Pczt,
+    pub(super) raw: Vec<u8>,
+    pub(super) txid: TxId,
+    /// Whether `raw` is exactly one NU8 v7 transaction with nothing after it.
+    pub(super) exact_v7: bool,
+    /// Whether the narrowed rule exempted the payment from sender discovery.
+    pub(super) exempt: bool,
 }
 
 fn index(status: Status) -> SqliteClientError {
