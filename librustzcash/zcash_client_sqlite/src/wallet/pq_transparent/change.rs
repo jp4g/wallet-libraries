@@ -1155,5 +1155,75 @@ mod tests {
                 .unwrap();
             assert_eq!(attempts, 0);
         }
+
+        #[test]
+        fn verify_spent_coins_refuses_a_legacy_coin_that_does_not_match_its_funding() {
+            use zcash_client_backend::pq_transparent::payment::SelectedCoin;
+            let mut wallet = Wallet::with_coins(&[4_000_000]);
+            let pq_funding = wallet.funding[0].clone();
+            let key = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
+            let public_key = secp256k1::PublicKey::from_secret_key(&key);
+            let address = transparent::address::TransparentAddress::from_pubkey(&public_key);
+            let transparent::address::TransparentAddress::PublicKeyHash(pkh) = address else {
+                unreachable!()
+            };
+            // A real P2PKH funding transaction paying the legacy key 1,000,000 zatoshis.
+            let funding = crate::wallet::pq_transparent::tests::tx_scoped::p2pkh_transaction(
+                zcash_primitives::transaction::TxVersion::V5,
+                BranchId::for_height(&network(), 12.into()),
+                1_000_000,
+                pkh,
+            );
+            let outpoint = transparent::bundle::OutPoint::new(*funding.txid().as_ref(), 0);
+            let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+                network().network_type(),
+                zcash_address::unified::PqScheme::Bonsai,
+                [5; 32],
+            ));
+            let tip = wallet.tip();
+            let mut draft = |value: u64, script_key: &secp256k1::PublicKey| {
+                let coin = SelectedCoin::Legacy {
+                    public_key,
+                    outpoint: outpoint.clone(),
+                    coin: transparent::bundle::TxOut::new(
+                        Zatoshis::const_from_u64(value),
+                        transparent::address::TransparentAddress::from_pubkey(script_key)
+                            .script()
+                            .into(),
+                    ),
+                };
+                let (id, quote) = wallet.db.propose_pq_transparent_spend(
+                    wallet.account,
+                    &tip,
+                    vec![coin],
+                    &recipient,
+                    PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+                    crate::wallet::pq_transparent::one_confirmation(),
+                    &FeeRule::standard(),
+                )?;
+                assert!(wallet.db.cancel_pq_transparent_payment(id).unwrap());
+                Ok::<_, SqliteClientError>(
+                    Pczt::parse(&quote.pczt.serialize(), &network(), 13.into()).unwrap(),
+                )
+            };
+            let funding = &[funding, pq_funding][..];
+            // The coin the funding transaction actually created is accepted.
+            draft(1_000_000, &public_key)
+                .unwrap()
+                .verify_spent_coins(funding)
+                .unwrap();
+            // A request claiming another value for that outpoint is refused.
+            assert!(
+                draft(1_500_000, &public_key)
+                    .unwrap()
+                    .verify_spent_coins(funding)
+                    .is_err()
+            );
+            let other = secp256k1::PublicKey::from_secret_key(
+                &secp256k1::SecretKey::from_secret_bytes([8; 32]).unwrap(),
+            );
+            // A script that is not the key's is already refused when proposing.
+            assert!(draft(1_000_000, &other).is_err());
+        }
     }
 }

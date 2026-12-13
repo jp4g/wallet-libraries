@@ -411,13 +411,18 @@ fn a_page_is_bounded_and_continues_after_the_cursor() {
     assert_eq!(rest[0].hold_active, Some(false));
 }
 
-/// A v5 transaction with one transparent output, which an NU8 read also accepts.
-fn v5_transaction() -> Vec<u8> {
+/// A transaction with one input from elsewhere and one P2PKH output of `value` to `pkh`.
+pub(crate) fn p2pkh_transaction(
+    version: zcash_primitives::transaction::TxVersion,
+    branch: zcash_protocol::consensus::BranchId,
+    value: u64,
+    pkh: [u8; 20],
+) -> zcash_primitives::transaction::Transaction {
     use transparent::{
         address::Script,
         bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut},
     };
-    use zcash_primitives::transaction::{TransactionData, TxVersion};
+    use zcash_primitives::transaction::TransactionData;
     let bundle = Bundle {
         vin: vec![TxIn::from_parts(
             OutPoint::new([3; 32], 0),
@@ -425,16 +430,16 @@ fn v5_transaction() -> Vec<u8> {
             u32::MAX,
         )],
         vout: vec![TxOut::new(
-            Zatoshis::const_from_u64(1000),
-            transparent::address::TransparentAddress::PublicKeyHash([4; 20])
+            Zatoshis::from_u64(value).unwrap(),
+            transparent::address::TransparentAddress::PublicKeyHash(pkh)
                 .script()
                 .into(),
         )],
         authorization: Authorized,
     };
-    let tx = TransactionData::<zcash_primitives::transaction::Authorized>::from_parts(
-        TxVersion::V5,
-        zcash_protocol::consensus::BranchId::Nu6,
+    TransactionData::<zcash_primitives::transaction::Authorized>::from_parts(
+        version,
+        branch,
         0,
         12.into(),
         Some(bundle),
@@ -443,7 +448,17 @@ fn v5_transaction() -> Vec<u8> {
         None,
     )
     .freeze()
-    .unwrap();
+    .unwrap()
+}
+
+/// A v5 transaction with one transparent output, which an NU8 read also accepts.
+pub(crate) fn v5_transaction() -> Vec<u8> {
+    let tx = p2pkh_transaction(
+        zcash_primitives::transaction::TxVersion::V5,
+        zcash_protocol::consensus::BranchId::Nu6,
+        1000,
+        [4; 20],
+    );
     let mut raw = vec![];
     tx.write(&mut raw).unwrap();
     raw
@@ -503,34 +518,26 @@ fn funding_resolution_reads_the_wallets_stored_copy_mined_or_not() {
         })
         .unwrap();
     let id_ref = wallet::get_account_ref(&db.conn, account).unwrap().0;
-    // A legacy funding transaction the ordinary wallet stored, and two reservations of the
-    // payment on it: one of a real output, one of an output it does not have.
-    let legacy = index_payment(&db.conn, id_ref, 2, 1_000_000, 12.into(), false);
-    let raw: Vec<u8> = db
-        .conn
-        .query_row(
-            "SELECT raw FROM pq_transparent_transactions WHERE txid=?1",
-            [legacy.as_ref()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    db.conn
-        .execute(
-            "DELETE FROM pq_transparent_receipts WHERE txid=?1",
-            [legacy.as_ref()],
-        )
-        .unwrap();
-    db.conn
-        .execute(
-            "DELETE FROM pq_transparent_transactions WHERE txid=?1",
-            [legacy.as_ref()],
-        )
-        .unwrap();
-    let tx = zcash_primitives::transaction::Transaction::read(
-        raw.as_slice(),
-        zcash_protocol::consensus::BranchId::Nu8,
-    )
-    .unwrap();
+    // A real P2PKH legacy funding transaction the ordinary wallet stored, and two
+    // reservations of the payment on it: one of its output, one of an output it does not have.
+    let tx = p2pkh_transaction(
+        zcash_primitives::transaction::TxVersion::V5,
+        zcash_protocol::consensus::BranchId::for_height(&network(), 12.into()),
+        1_000_000,
+        [6; 20],
+    );
+    let legacy = tx.txid();
+    let mut raw = vec![];
+    tx.write(&mut raw).unwrap();
+    assert!(
+        tx.transparent_bundle().unwrap().vout[0]
+            .recipient_address()
+            .is_some_and(|a| matches!(
+                a,
+                transparent::address::TransparentAddress::PublicKeyHash(_)
+            ))
+    );
+    let _ = id_ref;
     wallet::put_tx_data(&db.conn, &tx, None, None, None, 12.into()).unwrap();
     db.conn
         .execute(
@@ -630,4 +637,49 @@ fn funding_resolution_reads_the_wallets_stored_copy_mined_or_not() {
             transparent::bundle::OutPoint::new(*legacy.as_ref(), 99),
         ]
     );
+}
+
+#[test]
+fn a_summary_reports_the_hold_at_the_expiry_and_settlement_boundaries() {
+    let (_file, mut db, account, tip, _) = funded();
+    let id = db
+        .transactionally_with_extension::<_, _, SqliteClientError>(|db, _| {
+            propose_in_tx(db, account, &tip)
+        })
+        .unwrap();
+    let set = |db: &Db, expiry: u32, signed: bool, target: Option<u32>| {
+        db.conn
+            .execute(
+                "UPDATE pq_transparent_proposals SET expiry_height=?2,
+                 signed_tx=CASE WHEN ?3 THEN X'00' ELSE NULL END WHERE id=?1",
+                params![id, expiry, signed],
+            )
+            .unwrap();
+        db.conn.execute("DELETE FROM scan_queue", []).unwrap();
+        if let Some(target) = target {
+            // The tip is the block below the target.
+            db.conn
+                .execute(
+                    "INSERT INTO scan_queue (block_range_start, block_range_end, priority)
+                     VALUES (1, ?1, 10)",
+                    [target],
+                )
+                .unwrap();
+        }
+        db.get_pq_payment(id).unwrap().unwrap().hold_active
+    };
+    let e = 50;
+    // Unsigned: held through the expiry height, released one block later.
+    assert_eq!(set(&db, e, false, Some(e)), Some(true));
+    assert_eq!(set(&db, e, false, Some(e + 1)), Some(false));
+    // Signed: held through the settlement depth after expiry.
+    assert_eq!(set(&db, e, true, Some(e + 1)), Some(true));
+    assert_eq!(set(&db, e, true, Some(e + 1000)), Some(true));
+    assert_eq!(set(&db, e, true, Some(e + 1001)), Some(false));
+    // A payment that never expires is always held.
+    assert_eq!(set(&db, 0, false, Some(1_000_000)), Some(true));
+    assert_eq!(db.get_pq_payment(id).unwrap().unwrap().expiry_height, None);
+    // With no known tip the hold is unknown.
+    assert_eq!(set(&db, e, true, None), None);
+    let _ = &mut db;
 }

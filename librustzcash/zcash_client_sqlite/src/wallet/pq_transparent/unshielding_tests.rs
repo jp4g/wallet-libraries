@@ -1328,8 +1328,17 @@ mod tx_scoped {
             .unwrap();
         assert_eq!(generation, None);
         assert_eq!(discovery, super::proposals::CandidateDiscovery::ExemptOnly);
-        // Another connection provisions the recipient key: the payment is no longer exempt.
+        // Another connection provisions the recipient key and completes its discovery: the
+        // payment is no longer exempt, and complete discovery would now pass.
         super::super::tests::provision_through(db, account, &mut signer, 1);
+        let account_id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        let scan = coverage::Scan::begin(&db.conn, &db.params.clone(), account_id, &tip).unwrap();
+        db.conn
+            .execute(
+                "UPDATE pq_transparent_keys SET scanned_height=?1,scanned_hash=?2,scanned_start=?3",
+                params![tip.height, &tip.hash, u32::from(scan.start)],
+            )
+            .unwrap();
         let refused: Result<(Vec<u8>, ()), SqliteClientError> =
             db.commit_broadcast(id, &tip_seen, generation, discovery, |_, _| {
                 panic!("a payment that lost its exemption is refused before the extension")
@@ -1380,5 +1389,159 @@ mod tx_scoped {
             ))
             .unwrap();
         assert_eq!(raw, stored);
+    }
+
+    fn make_ext(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE ext_operations (
+             payment BLOB NOT NULL, note TEXT NOT NULL CHECK(note != 'fail'))",
+        )
+        .unwrap();
+    }
+
+    fn payments(conn: &Connection) -> i64 {
+        conn.query_row("SELECT count(*) FROM pq_transparent_proposals", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn releasing_an_expired_payment_rolls_back_with_the_extension() {
+        let (mut st, tip) = unprovisioned();
+        let to = external(&st);
+        let account = st.test_account().unwrap().id();
+        let (old, _) = propose_with(&mut st, &tip, &to, PqSenderDiscovery::IronwoodOnly).unwrap();
+        let db = st.wallet_mut().db_mut();
+        make_ext(&db.conn);
+        // The saved payment expires; its note lock stays until a proposal releases it.
+        db.conn
+            .execute(
+                "UPDATE pq_transparent_proposals SET expiry_height=1 WHERE id=?1",
+                [old],
+            )
+            .unwrap();
+        let held = locks(&db.conn);
+        assert_ne!(held, vec![(None, None)]);
+        let attempt = |db: &mut WalletDb<Connection, LocalNetwork, _, _>, note: &str| {
+            db.transactionally_with_extension::<_, _, SqliteClientError>(|db, ext| {
+                let (id, _) = db.propose_ironwood_payment_in_tx(
+                    account,
+                    &tip,
+                    &to,
+                    PaymentAmount::Exact(Zatoshis::const_from_u64(AMOUNT)),
+                    ConfirmationsPolicy::MIN,
+                    &FeeRule::standard(),
+                    PqSenderDiscovery::IronwoodOnly,
+                )?;
+                ext.execute(
+                    "INSERT INTO ext_operations (payment, note) VALUES (?1, ?2)",
+                    rusqlite::params![id, note],
+                )?;
+                Ok(id)
+            })
+        };
+        // A failing extension write undoes the release of the expired payment too.
+        assert!(attempt(db, "fail").is_err());
+        assert_eq!(payments(&db.conn), 1);
+        assert!(db.get_pq_payment(old).unwrap().is_some());
+        assert_eq!(locks(&db.conn), held);
+        let new = attempt(db, "proposed").unwrap();
+        assert!(db.get_pq_payment(old).unwrap().is_none());
+        assert!(db.get_pq_payment(new).unwrap().is_some());
+        assert_eq!(payments(&db.conn), 1);
+    }
+
+    /// The wallet's unmined change notes and the txid of the transaction holding them.
+    fn pending_change(conn: &Connection) -> Vec<(u64, Vec<u8>)> {
+        let mut statement = conn
+            .prepare(
+                "SELECT n.value, t.txid FROM ironwood_received_notes n
+                 JOIN transactions t ON t.id_tx = n.transaction_id
+                 WHERE n.is_change AND t.mined_height IS NULL ORDER BY n.id",
+            )
+            .unwrap();
+        statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn pending_change_follows_admission_through_rollback_commit_and_reopen() {
+        let (mut st, tip) = unprovisioned();
+        let to = external(&st);
+        let (id, quote) =
+            propose_with(&mut st, &tip, &to, PqSenderDiscovery::IronwoodOnly).unwrap();
+        assert!(quote.change_value.is_positive());
+        sign_and_store(&mut st, id, &quote, &tip);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let db = st.wallet_mut().db_mut();
+        db.transparent_ledger_mode = None;
+        let admit = |db: &mut WalletDb<Connection, LocalNetwork, _, _>, fail: bool| {
+            rt.block_on(db.pq_transparent_payment_for_broadcast_with_extension(
+                id,
+                &mut FakeIndex::new("regtest", vec![tip.clone(), tip.clone()]),
+                PqSenderDiscovery::IronwoodOnly,
+                |_, admitted| {
+                    if fail {
+                        Err(SqliteClientError::AccountUnknown)
+                    } else {
+                        Ok(admitted.txid)
+                    }
+                },
+            ))
+        };
+        assert!(pending_change(&db.conn).is_empty());
+        assert!(admit(db, true).is_err());
+        assert!(pending_change(&db.conn).is_empty());
+        let (_, txid) = admit(db, false).unwrap();
+        let expected = vec![(quote.change_value.into_u64(), txid.as_ref().to_vec())];
+        assert_eq!(pending_change(&db.conn), expected);
+        // A copy of the committed database, opened afresh, holds the same change.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reopened.db");
+        db.conn
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let reopened = Connection::open(&path).unwrap();
+        assert_eq!(pending_change(&reopened), expected);
+    }
+
+    #[test]
+    fn admission_refuses_a_stored_transaction_of_another_version() {
+        let (mut st, tip) = unprovisioned();
+        let to = external(&st);
+        let (id, quote) =
+            propose_with(&mut st, &tip, &to, PqSenderDiscovery::IronwoodOnly).unwrap();
+        sign_and_store(&mut st, id, &quote, &tip);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let db = st.wallet_mut().db_mut();
+        db.conn
+            .execute(
+                "UPDATE pq_transparent_proposals SET signed_tx=?1 WHERE id=?2",
+                rusqlite::params![
+                    crate::wallet::pq_transparent::tests::tx_scoped::v5_transaction(),
+                    id
+                ],
+            )
+            .unwrap();
+        let refused: Result<(Vec<u8>, ()), SqliteClientError> =
+            rt.block_on(db.pq_transparent_payment_for_broadcast_with_extension(
+                id,
+                &mut FakeIndex::new("regtest", vec![tip.clone(), tip.clone()]),
+                PqSenderDiscovery::IronwoodOnly,
+                |_, _| panic!("a v5 transaction is refused before the extension"),
+            ));
+        assert!(refused.is_err());
+        assert_eq!(recorded_spends(&db.conn), 0);
+        assert!(pending_change(&db.conn).is_empty());
     }
 }

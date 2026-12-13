@@ -542,7 +542,7 @@ mod tests {
     mod discovery_tip;
     mod legacy_reservations;
     #[cfg(feature = "transaction-scoped-pq")]
-    mod tx_scoped;
+    pub(super) mod tx_scoped;
 
     use super::*;
     use crate::{
