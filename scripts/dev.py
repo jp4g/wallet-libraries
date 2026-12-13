@@ -28,6 +28,9 @@ CONFIGS = {
     "proving": (["-p", "zakura-client-backend", "-p", "zakura-client-sqlite"], ["orchard", "transparent-inputs", "transparent-key-import", "test-dependencies", "pczt-tests", "proving-tests", "unstable"]),
     "pczt": (["-p", "zakura-pczt"], ["internal-tests"]),
     "sqlite": (["-p", "zakura-client-sqlite"], ["test-dependencies"]),
+    # Transaction-scoped PQ payment APIs, with the proving fixtures their Ironwood tests need.
+    # Feature-off coverage stays in the lanes above.
+    "pq-transaction-scoped": (["-p", "zakura-client-sqlite"], ["pczt-tests", "transaction-scoped-pq"]),
     # Product lanes retain their existing behavior and select the consolidated client.
     "enhance-wallet": (["-p", "zakura-pir-client"], ["enhance", "wallet"]),
     "enhance": (["-p", "zakura-pir-client"], ["enhance"]),
