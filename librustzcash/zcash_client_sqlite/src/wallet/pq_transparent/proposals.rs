@@ -103,6 +103,22 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         id: Uuid,
         client: &mut impl PqIndex,
     ) -> Result<Vec<u8>, SqliteClientError> {
+        let (tip, generation) = self.broadcast_evidence(id, client).await?;
+        // Another wallet handle may have updated the account while the RPCs were in flight.
+        super::discovery::check_public_dispatch(self.conn.borrow(), generation)?;
+        // Record the spend and pending change only after the network checks pass.
+        let (_, current) = self.broadcast_candidate(id, &tip, true)?;
+        Ok(current)
+    }
+
+    /// The network part of broadcast admission, run outside any wallet transaction: the
+    /// index's tip, read before and after the candidate and legacy funding checks, and the
+    /// transparent policy generation the final check must still see.
+    pub(super) async fn broadcast_evidence(
+        &mut self,
+        id: Uuid,
+        client: &mut impl PqIndex,
+    ) -> Result<(BlockId, u64), SqliteClientError> {
         // The funding check below sends the payment's legacy addresses and its txid to the
         // service, so it runs only where public discovery is allowed.
         let generation = super::discovery::require_public_discovery(
@@ -123,11 +139,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         if client.latest_block().await.map_err(index)? != tip {
             return Err(PqTransparentWalletError::ChainChanged.into());
         }
-        // Another wallet handle may have updated the account while the RPCs were in flight.
-        super::discovery::check_public_dispatch(self.conn.borrow(), generation)?;
-        // Record the spend and pending change only after the network checks pass.
-        let (_, current) = self.broadcast_candidate(id, &tip, true)?;
-        Ok(current)
+        Ok((tip, generation))
     }
 
     pub(super) fn broadcast_candidate(
@@ -136,42 +148,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         tip: &BlockId,
         record: bool,
     ) -> Result<(Pczt, Vec<u8>), SqliteClientError> {
-        self.transactionally(|db| {
-            let conn = db.conn.0;
-            let target = active_target(conn, db.params)?;
-            let (account, encoded, raw): (i64, Vec<u8>, Vec<u8>) = conn
-                .query_row(
-                    "SELECT account_id,envelope,signed_tx FROM pq_transparent_proposals
-                 WHERE id=?1 AND length(envelope)>0 AND signed_tx IS NOT NULL AND (expiry_height=0 OR expiry_height>=?2)",
-                    params![id, u32::from(target)],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?
-                .ok_or(PqTransparentWalletError::UnknownPayment)?;
-            checked_discovery(conn, account, db.params, target, tip)?;
-            let proposal = Pczt::parse(&encoded, db.params, target)
-                .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
-            let tx = Transaction::read(raw.as_slice(), BranchId::Nu8)?;
-            let txid = tx.txid();
-            check_funding(conn, db.params, account, target, &proposal, Some(txid))?;
-            if spends_ironwood_notes(&proposal)? {
-                #[cfg(feature = "orchard")]
-                super::notes::check_ironwood_spends(
-                    conn,
-                    db.params,
-                    target,
-                    &tx,
-                    &proposal,
-                    id,
-                    account,
-                    &db.transparent_pir_session,
-                    record,
-                )?;
-                #[cfg(not(feature = "orchard"))]
-                let _ = record;
-            }
-            Ok((proposal, raw))
-        })
+        self.transactionally(|db| db.broadcast_candidate_within(id, tip, record))
     }
 
     /// Cancels an unsigned payment and releases its transparent outpoints and Ironwood notes.
@@ -290,6 +267,52 @@ impl<P: Parameters, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
                 account,
                 &saved_request(&saved)?,
             )
+        }
+    }
+
+    /// [`Self::broadcast_candidate`] in the caller's wallet transaction.
+    pub(super) fn broadcast_candidate_within(
+        &mut self,
+        id: Uuid,
+        tip: &BlockId,
+        record: bool,
+    ) -> Result<(Pczt, Vec<u8>), SqliteClientError> {
+        let db = self;
+        {
+            let conn = db.conn.0;
+            let target = active_target(conn, db.params)?;
+            let (account, encoded, raw): (i64, Vec<u8>, Vec<u8>) = conn
+                .query_row(
+                    "SELECT account_id,envelope,signed_tx FROM pq_transparent_proposals
+                 WHERE id=?1 AND length(envelope)>0 AND signed_tx IS NOT NULL AND (expiry_height=0 OR expiry_height>=?2)",
+                    params![id, u32::from(target)],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+                .ok_or(PqTransparentWalletError::UnknownPayment)?;
+            checked_discovery(conn, account, db.params, target, tip)?;
+            let proposal = Pczt::parse(&encoded, db.params, target)
+                .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
+            let tx = Transaction::read(raw.as_slice(), BranchId::Nu8)?;
+            let txid = tx.txid();
+            check_funding(conn, db.params, account, target, &proposal, Some(txid))?;
+            if spends_ironwood_notes(&proposal)? {
+                #[cfg(feature = "orchard")]
+                super::notes::check_ironwood_spends(
+                    conn,
+                    db.params,
+                    target,
+                    &tx,
+                    &proposal,
+                    id,
+                    account,
+                    &db.transparent_pir_session,
+                    record,
+                )?;
+                #[cfg(not(feature = "orchard"))]
+                let _ = record;
+            }
+            Ok((proposal, raw))
         }
     }
 

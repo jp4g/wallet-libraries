@@ -896,4 +896,137 @@ mod tx_scoped {
                 .unwrap()
         );
     }
+
+    use crate::wallet::pq_transparent::PqBroadcastAdmission;
+
+    /// Proves and signs a saved Ironwood-funded payment with the account's key and stores it.
+    fn sign_and_store(st: &mut State, id: uuid::Uuid, quote: &QuotedPayment, tip: &BlockId) {
+        let network = *st.network();
+        let mut signed = Pczt::parse(&quote.pczt.serialize(), &network, tip_target(tip)).unwrap();
+        signed.finalize_io().unwrap();
+        signed
+            .prove(&ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
+            .unwrap();
+        let sk = OrchardPoolTester::usk_to_sk(st.test_account().unwrap().usk());
+        signed
+            .sign_ironwood(&SpendAuthorizingKey::from(sk))
+            .unwrap();
+        st.wallet_mut()
+            .db_mut()
+            .store_signed_pq_transparent_payment(id, &signed.serialize(), &[])
+            .unwrap();
+    }
+
+    fn stored_tx(conn: &Connection, id: uuid::Uuid) -> Vec<u8> {
+        conn.query_row(
+            "SELECT signed_tx FROM pq_transparent_proposals WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn recorded_spends(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM ironwood_received_note_spends",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn is_incomplete<T>(result: Result<T, SqliteClientError>) -> bool {
+        matches!(
+            result,
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::DiscoveryIncomplete
+            ))
+        )
+    }
+
+    #[test]
+    fn broadcast_admission_commits_with_the_extension_attempt_or_not_at_all() {
+        let (mut st, keys, tip) = funded();
+        let to = recipient(&st, &keys);
+        let (id, quote) = propose(&mut st, &tip, &to).unwrap();
+        sign_and_store(&mut st, id, &quote, &tip);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let db = st.wallet_mut().db_mut();
+        db.conn
+            .execute_batch(
+                "CREATE TABLE ext_attempts (
+                 txid BLOB NOT NULL, digest BLOB NOT NULL, state TEXT NOT NULL)",
+            )
+            .unwrap();
+        let stored = stored_tx(&db.conn, id);
+        let locks_before = locks(&db.conn);
+        let attempts = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT count(*) FROM ext_attempts", [], |row| row.get(0))
+                .unwrap()
+        };
+        let start = |ext: &crate::ExtensionTransaction<'_>, admitted: &PqBroadcastAdmission| {
+            ext.execute(
+                "INSERT INTO ext_attempts (txid, digest, state) VALUES (?1, ?2, 'started')",
+                params![admitted.txid.as_ref(), &admitted.tx_digest[..]],
+            )
+        };
+
+        // A failing extension write undoes the engine's spend and change records too.
+        let failed: Result<(Vec<u8>, ()), SqliteClientError> =
+            rt.block_on(db.pq_transparent_payment_for_broadcast_with_extension(
+                id,
+                &mut FakeIndex::new("regtest", vec![tip.clone(), tip.clone()]),
+                |ext, admitted| {
+                    start(ext, admitted)?;
+                    Err(SqliteClientError::AccountUnknown)
+                },
+            ));
+        assert!(matches!(failed, Err(SqliteClientError::AccountUnknown)));
+        assert_eq!(recorded_spends(&db.conn), 0);
+        assert_eq!(attempts(&db.conn), 0);
+        assert_eq!(locks(&db.conn), locks_before);
+
+        // Success returns exactly the stored bytes, after the attempt and spend committed.
+        let (raw, admitted) = rt
+            .block_on(db.pq_transparent_payment_for_broadcast_with_extension(
+                id,
+                &mut FakeIndex::new("regtest", vec![tip.clone(), tip.clone()]),
+                |ext, admitted| {
+                    start(ext, admitted)?;
+                    Ok::<_, SqliteClientError>(admitted.clone())
+                },
+            ))
+            .unwrap();
+        assert_eq!(raw, stored);
+        let tx = Transaction::read(raw.as_slice(), BranchId::Nu8).unwrap();
+        assert_eq!(admitted.txid, tx.txid());
+        assert_eq!(
+            admitted.tx_digest,
+            <[u8; 32]>::from(sha2::Sha256::digest(&raw))
+        );
+        assert_eq!(admitted.tip, tip);
+        assert_eq!(attempts(&db.conn), 1);
+        assert_eq!(recorded_spends(&db.conn), 1);
+
+        // The wallet moves on after the evidence was gathered: the final check refuses it
+        // and the closure never runs.
+        let (h, _) = st.generate_empty_block();
+        st.scan_cached_blocks(h, 1);
+        let db = st.wallet_mut().db_mut();
+        let generation =
+            discovery::require_public_discovery(&db.conn, db.transparent_ledger_mode).unwrap();
+        let moved: Result<(Vec<u8>, ()), SqliteClientError> = db.commit_broadcast(
+            id,
+            &tip,
+            generation,
+            |_, _| -> Result<(), SqliteClientError> {
+                panic!("admission must fail before the extension writes")
+            },
+        );
+        assert!(is_incomplete(moved));
+        assert_eq!(attempts(&db.conn), 1);
+    }
 }

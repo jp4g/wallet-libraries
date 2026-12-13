@@ -16,7 +16,7 @@
 //! caller must propagate every error from these methods out of the closure, never catch it
 //! and return `Ok`. None of them offers method-level recovery inside a transaction.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, BorrowMut};
 
 use rusqlite::{Connection, OptionalExtension};
 use secrecy::SecretVec;
@@ -25,6 +25,7 @@ use transparent::bundle::OutPoint;
 use uuid::Uuid;
 use zcash_client_backend::{
     data_api::wallet::ConfirmationsPolicy,
+    pq_transparent::history::PqIndex,
     pq_transparent::payment::{Destination, PaymentAmount, QuotedPayment, SelectedCoin},
     proto::service::BlockId,
 };
@@ -36,7 +37,7 @@ use zcash_protocol::{
 
 use super::{coins, invalid};
 use crate::{
-    AccountUuid, SqlTransaction, WalletDb,
+    AccountUuid, ExtensionTransaction, SqlTransaction, WalletDb,
     error::{PqTransparentWalletError, SqliteClientError},
     wallet,
 };
@@ -426,5 +427,76 @@ fn retained_funding<P: Parameters>(
             "stored funding transaction does not match its outpoint",
         )),
         None => Ok(None),
+    }
+}
+
+/// What final broadcast admission validated, handed to the caller's extension closure
+/// before the wallet commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqBroadcastAdmission {
+    /// The saved payment.
+    pub id: Uuid,
+    /// The id of the signed transaction.
+    pub txid: TxId,
+    /// SHA-256 of the exact bytes that are returned for broadcast.
+    pub tx_digest: [u8; 32],
+    /// The index tip the network checks observed.
+    pub tip: BlockId,
+}
+
+impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// [`WalletDb::pq_transparent_payment_for_broadcast_with`], with its final step sharing
+    /// one wallet transaction with the caller's extension writes.
+    ///
+    /// The index evidence (server info, and the tip read before and after the candidate and
+    /// legacy funding checks) is gathered outside any wallet transaction by the same code as
+    /// the method without an extension. Then one transaction rechecks the transparent policy
+    /// generation and runs the same final candidate check, which revalidates the payment,
+    /// sender discovery against the observed tip, funding, and Ironwood notes and anchor,
+    /// and records the spend and pending change. `record` then receives the extension handle
+    /// and what was admitted, for example to record a submission attempt. The signed bytes
+    /// are returned only after that transaction commits. If any step fails, `record`
+    /// included, nothing is recorded.
+    pub async fn pq_transparent_payment_for_broadcast_with_extension<F, A, E>(
+        &mut self,
+        id: Uuid,
+        client: &mut impl PqIndex,
+        record: F,
+    ) -> Result<(Vec<u8>, A), E>
+    where
+        F: FnOnce(&ExtensionTransaction<'_>, &PqBroadcastAdmission) -> Result<A, E>,
+        E: From<SqliteClientError> + From<rusqlite::Error>,
+    {
+        let (tip, generation) = self.broadcast_evidence(id, client).await?;
+        self.commit_broadcast(id, &tip, generation, record)
+    }
+
+    /// The final, transactional step of broadcast admission.
+    pub(super) fn commit_broadcast<F, A, E>(
+        &mut self,
+        id: Uuid,
+        tip: &BlockId,
+        generation: u64,
+        record: F,
+    ) -> Result<(Vec<u8>, A), E>
+    where
+        F: FnOnce(&ExtensionTransaction<'_>, &PqBroadcastAdmission) -> Result<A, E>,
+        E: From<SqliteClientError> + From<rusqlite::Error>,
+    {
+        self.transactionally_with_extension(|db, ext| {
+            // Another wallet handle may have changed the policy while the RPCs were in flight.
+            super::discovery::check_public_dispatch(db.conn.0, generation)?;
+            let (_, raw) = db.broadcast_candidate_within(id, tip, true)?;
+            let tx = Transaction::read(raw.as_slice(), BranchId::Nu8)
+                .map_err(SqliteClientError::from)?;
+            let admission = PqBroadcastAdmission {
+                id,
+                txid: tx.txid(),
+                tx_digest: Sha256::digest(&raw).into(),
+                tip: tip.clone(),
+            };
+            let recorded = record(ext, &admission)?;
+            Ok((raw, recorded))
+        })
     }
 }
