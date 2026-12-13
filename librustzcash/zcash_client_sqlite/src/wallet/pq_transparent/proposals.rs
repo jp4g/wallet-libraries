@@ -79,74 +79,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         funding: &[Transaction],
     ) -> Result<(), SqliteClientError> {
         self.transactionally(|db| {
-            let conn = db.conn.0;
-            let target = active_target(conn, db.params)?;
-            let (account, saved): (i64, Vec<u8>) = conn.query_row(
-                "SELECT account_id, envelope FROM pq_transparent_proposals WHERE id=?1 AND length(envelope)>0", [id],
-                |row| Ok((row.get(0)?, row.get(1)?))
-            ).optional()?.ok_or(PqTransparentWalletError::UnknownPayment)?;
-            let decode = |bytes: &[u8]| Pczt::parse(bytes, db.params, target)
-                .map_err(|_| SqliteClientError::from(PqTransparentWalletError::InvalidSigningRequest));
-            // The saved request was checked when it was reserved, so a failure to read it
-            // again is damage, except that it may have expired since.
-            let saved_request = |bytes: &[u8]| Pczt::parse(bytes, db.params, target)
-                .map_err(|error| match error {
-                    pczt::v3::Error::Inactive => {
-                        SqliteClientError::from(PqTransparentWalletError::InvalidSigningRequest)
-                    }
-                    _ => invalid("invalid saved PQ transparent signing request"),
-                });
-            let proposal = saved_request(&saved)?;
-            let spends_notes = spends_ironwood_notes(&proposal)?;
-            #[cfg(feature = "orchard")]
-            let note_count = if spends_notes { proposal.ironwood_spend_nullifiers().map_err(|_| invalid("invalid Ironwood spends"))?.len() } else { 0 };
-            let tx = proposal
-                .combine(decode(signed_envelope)?)
-                .and_then(|combined| {
-                    combined.verify_spent_coins(funding)?;
-                    combined.finalize()
-                })
-                .and_then(|signed| signed.extract())
-                .map_err(|error| match error {
-                    pczt::v3::Error::CoinbaseTransparentOutput => {
-                        PqTransparentWalletError::CoinbaseTransparentOutput
-                    }
-                    _ => PqTransparentWalletError::UnauthorizedReply,
-                })?;
-            if spends_notes {
-                #[cfg(feature = "orchard")]
-                {
-                    // Extraction verifies signatures but leaves proof verification to the wallet.
-                    let bundle = tx.ironwood_bundle().ok_or(PqTransparentWalletError::UnauthorizedReply)?;
-                    let vk = orchard::circuit::VerifyingKey::build(bundle.bundle_version().circuit_version());
-                    bundle.verify_proof(&vk).map_err(|_| PqTransparentWalletError::UnauthorizedReply)?;
-                    // A rewind can revive a signed transaction after its nominal expiry.
-                    let until = u64::from(u32::from(tx.expiry_height()))
-                        .saturating_add(super::PQ_TRANSPARENT_SETTLEMENT_DEPTH)
-                        .min(u64::from(u32::MAX));
-                    let held = conn.execute(
-                        "UPDATE ironwood_received_notes SET lock_expiry_height=?1 WHERE lock_owner=?2",
-                        params![until, lock_owner(id).as_bytes()],
-                    )?;
-                    if held != note_count {
-                        return Err(PqTransparentWalletError::InputUnavailable.into());
-                    }
-                }
-            }
-            let mut raw = vec![];
-            tx.write(&mut raw)?;
-            // Extracting an Ironwood bundle produces a fresh binding signature. A retry
-            // of the same verified reply must keep the bytes chosen for the first broadcast.
-            let digest = Sha256::digest(signed_envelope);
-            if conn.execute(
-                "UPDATE pq_transparent_proposals
-                 SET signed_tx=COALESCE(signed_tx, ?2), signed_reply_digest=COALESCE(signed_reply_digest, ?3)
-                 WHERE id=?1 AND (signed_tx IS NULL OR signed_tx=?2 OR signed_reply_digest=?3)",
-                params![id, raw, &digest[..]],
-            )? != 1 {
-                return Err(PqTransparentWalletError::AlreadySigned.into());
-            }
-            super::change::record_signed(conn, db.params.network_type(), account, &saved_request(&saved)?)
+            db.store_signed_pq_transparent_payment_within(id, signed_envelope, funding)
         })
     }
 
@@ -253,13 +186,123 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// change key that cancelling, or the draft's expiry, made available to other payments and
     /// receive addresses.
     pub fn cancel_pq_transparent_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
-        self.transactionally(|db| {
-            let cancelled = wallet::transparent_reservations::cancel_unsigned(db.conn.0, id)?;
-            if cancelled {
-                release_notes(db.conn.0, lock_owner(id))?;
+        self.transactionally(|db| db.cancel_pq_transparent_payment_within(id))
+    }
+}
+
+impl<P: Parameters, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
+    /// [`WalletDb::store_signed_pq_transparent_payment`] in the caller's wallet transaction.
+    pub(super) fn store_signed_pq_transparent_payment_within(
+        &mut self,
+        id: Uuid,
+        signed_envelope: &[u8],
+        funding: &[Transaction],
+    ) -> Result<(), SqliteClientError> {
+        let db = self;
+        {
+            let conn = db.conn.0;
+            let target = active_target(conn, db.params)?;
+            let (account, saved): (i64, Vec<u8>) = conn.query_row(
+                "SELECT account_id, envelope FROM pq_transparent_proposals WHERE id=?1 AND length(envelope)>0", [id],
+                |row| Ok((row.get(0)?, row.get(1)?))
+            ).optional()?.ok_or(PqTransparentWalletError::UnknownPayment)?;
+            let decode = |bytes: &[u8]| {
+                Pczt::parse(bytes, db.params, target).map_err(|_| {
+                    SqliteClientError::from(PqTransparentWalletError::InvalidSigningRequest)
+                })
+            };
+            // The saved request was checked when it was reserved, so a failure to read it
+            // again is damage, except that it may have expired since.
+            let saved_request = |bytes: &[u8]| {
+                Pczt::parse(bytes, db.params, target).map_err(|error| match error {
+                    pczt::v3::Error::Inactive => {
+                        SqliteClientError::from(PqTransparentWalletError::InvalidSigningRequest)
+                    }
+                    _ => invalid("invalid saved PQ transparent signing request"),
+                })
+            };
+            let proposal = saved_request(&saved)?;
+            let spends_notes = spends_ironwood_notes(&proposal)?;
+            #[cfg(feature = "orchard")]
+            let note_count = if spends_notes {
+                proposal
+                    .ironwood_spend_nullifiers()
+                    .map_err(|_| invalid("invalid Ironwood spends"))?
+                    .len()
+            } else {
+                0
+            };
+            let tx = proposal
+                .combine(decode(signed_envelope)?)
+                .and_then(|combined| {
+                    combined.verify_spent_coins(funding)?;
+                    combined.finalize()
+                })
+                .and_then(|signed| signed.extract())
+                .map_err(|error| match error {
+                    pczt::v3::Error::CoinbaseTransparentOutput => {
+                        PqTransparentWalletError::CoinbaseTransparentOutput
+                    }
+                    _ => PqTransparentWalletError::UnauthorizedReply,
+                })?;
+            if spends_notes {
+                #[cfg(feature = "orchard")]
+                {
+                    // Extraction verifies signatures but leaves proof verification to the wallet.
+                    let bundle = tx
+                        .ironwood_bundle()
+                        .ok_or(PqTransparentWalletError::UnauthorizedReply)?;
+                    let vk = orchard::circuit::VerifyingKey::build(
+                        bundle.bundle_version().circuit_version(),
+                    );
+                    bundle
+                        .verify_proof(&vk)
+                        .map_err(|_| PqTransparentWalletError::UnauthorizedReply)?;
+                    // A rewind can revive a signed transaction after its nominal expiry.
+                    let until = u64::from(u32::from(tx.expiry_height()))
+                        .saturating_add(super::PQ_TRANSPARENT_SETTLEMENT_DEPTH)
+                        .min(u64::from(u32::MAX));
+                    let held = conn.execute(
+                        "UPDATE ironwood_received_notes SET lock_expiry_height=?1 WHERE lock_owner=?2",
+                        params![until, lock_owner(id).as_bytes()],
+                    )?;
+                    if held != note_count {
+                        return Err(PqTransparentWalletError::InputUnavailable.into());
+                    }
+                }
             }
-            Ok(cancelled)
-        })
+            let mut raw = vec![];
+            tx.write(&mut raw)?;
+            // Extracting an Ironwood bundle produces a fresh binding signature. A retry
+            // of the same verified reply must keep the bytes chosen for the first broadcast.
+            let digest = Sha256::digest(signed_envelope);
+            if conn.execute(
+                "UPDATE pq_transparent_proposals
+                 SET signed_tx=COALESCE(signed_tx, ?2), signed_reply_digest=COALESCE(signed_reply_digest, ?3)
+                 WHERE id=?1 AND (signed_tx IS NULL OR signed_tx=?2 OR signed_reply_digest=?3)",
+                params![id, raw, &digest[..]],
+            )? != 1 {
+                return Err(PqTransparentWalletError::AlreadySigned.into());
+            }
+            super::change::record_signed(
+                conn,
+                db.params.network_type(),
+                account,
+                &saved_request(&saved)?,
+            )
+        }
+    }
+
+    /// [`WalletDb::cancel_pq_transparent_payment`] in the caller's wallet transaction.
+    pub(super) fn cancel_pq_transparent_payment_within(
+        &mut self,
+        id: Uuid,
+    ) -> Result<bool, SqliteClientError> {
+        let cancelled = wallet::transparent_reservations::cancel_unsigned(self.conn.0, id)?;
+        if cancelled {
+            release_notes(self.conn.0, lock_owner(id))?;
+        }
+        Ok(cancelled)
     }
 }
 

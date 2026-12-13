@@ -1,0 +1,286 @@
+//! The transaction-scoped payment entry points, payment inspection and funding resolution.
+
+use super::*;
+use sha2::{Digest, Sha256};
+use zcash_client_backend::{
+    pq_transparent::payment::{Destination, PaymentAmount},
+    proto::service::BlockId,
+};
+use zcash_primitives::transaction::fees::zip317::FeeRule;
+use zcash_protocol::value::Zatoshis;
+
+type Db = WalletDb<
+    rusqlite::Connection,
+    LocalNetwork,
+    crate::util::testing::FixedClock,
+    zcash_client_backend::data_api::testing::TestRng,
+>;
+
+const EXT_TABLE: &str = "CREATE TABLE ext_operations (
+    payment BLOB NOT NULL, note TEXT NOT NULL CHECK(note != 'fail'))";
+
+fn ext_rows(db: &Db) -> i64 {
+    db.conn
+        .query_row("SELECT count(*) FROM ext_operations", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// A wallet whose new-seed account was created together with an extension row, has
+/// discovered its PQ keys at block 12, and holds one 4 ZEC PQ coin.
+fn funded() -> (
+    tempfile::NamedTempFile,
+    Db,
+    AccountUuid,
+    BlockId,
+    zcash_protocol::TxId,
+) {
+    let network = network();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+    WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+    db.conn.execute_batch(EXT_TABLE).unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+
+    // A failing extension write undoes the account too.
+    let failed: Result<_, SqliteClientError> = db.transactionally_with_extension(|db, ext| {
+        let (account, _) =
+            db.create_account_from_new_seed_in_tx("Regtest", &seed, &birthday, None)?;
+        ext.execute(
+            "INSERT INTO ext_operations (payment, note) VALUES (?1, 'fail')",
+            [account.expose_uuid()],
+        )?;
+        Ok(account)
+    });
+    assert!(failed.is_err());
+    assert!(wallet::get_account_ids(&db.conn).unwrap().is_empty());
+    assert_eq!(ext_rows(&db), 0);
+
+    let account = db
+        .transactionally_with_extension::<_, _, SqliteClientError>(|db, ext| {
+            let (account, _) =
+                db.create_account_from_new_seed_in_tx("Regtest", &seed, &birthday, None)?;
+            ext.execute(
+                "INSERT INTO ext_operations (payment, note) VALUES (?1, 'account')",
+                [account.expose_uuid()],
+            )?;
+            Ok(account)
+        })
+        .unwrap();
+    assert_eq!(ext_rows(&db), 1);
+    db.conn.execute("DELETE FROM ext_operations", []).unwrap();
+    // A new seed may issue before its first scan.
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    let skip: bool = db
+        .conn
+        .query_row(
+            "SELECT NOT initial_scan_required FROM pq_transparent_accounts WHERE account_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(skip);
+
+    db.update_chain_tip(12.into()).unwrap();
+    let mut signer = SeedPqSigner::new(&seed, &network, 13.into()).unwrap();
+    provision_through(&mut db, account, &mut signer, 10);
+    let tip = BlockId {
+        height: 12,
+        hash: vec![1; 32],
+    };
+    let scan = coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
+    db.conn
+        .execute(
+            "UPDATE pq_transparent_keys SET scanned_start=?1,scanned_height=12,scanned_hash=?2",
+            params![u32::from(scan.start), &tip.hash],
+        )
+        .unwrap();
+    let funding = index_payment(&db.conn, id, 1, 4_000_000, 12.into(), false);
+    (file, db, account, tip, funding)
+}
+
+fn propose_in_tx(
+    db: &mut WalletDb<crate::SqlTransaction<'_>, &LocalNetwork, impl Sized, impl Sized>,
+    account: AccountUuid,
+    tip: &BlockId,
+) -> Result<uuid::Uuid, SqliteClientError> {
+    let recipient = Destination::Legacy {
+        network: network().network_type(),
+        address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
+    };
+    Ok(db
+        .propose_pq_transparent_spend_in_tx(
+            account,
+            tip,
+            vec![],
+            &recipient,
+            PaymentAmount::Exact(Zatoshis::const_from_u64(1_000_000)),
+            crate::wallet::pq_transparent::one_confirmation(),
+            &FeeRule::standard(),
+        )?
+        .0)
+}
+
+fn spendable(db: &Db, account: AccountUuid) -> usize {
+    db.spendable_pq_transparent_coins(
+        account,
+        13.into(),
+        crate::wallet::pq_transparent::one_confirmation(),
+    )
+    .unwrap()
+    .len()
+}
+
+#[test]
+fn a_failed_extension_write_rolls_back_the_reservation() {
+    let (_file, mut db, account, tip, _) = funded();
+    assert_eq!(spendable(&db, account), 1);
+    let failed: Result<(), SqliteClientError> = db.transactionally_with_extension(|db, ext| {
+        let id = propose_in_tx(db, account, &tip)?;
+        // The reservation is visible inside the transaction.
+        assert_eq!(db.list_pq_payments(None, None, 10)?.len(), 1);
+        ext.execute(
+            "INSERT INTO ext_operations (payment, note) VALUES (?1, 'fail')",
+            [id],
+        )?;
+        Ok(())
+    });
+    assert!(failed.is_err());
+    assert!(db.list_pq_payments(None, None, 10).unwrap().is_empty());
+    assert_eq!(spendable(&db, account), 1);
+    assert_eq!(ext_rows(&db), 0);
+
+    let id = db
+        .transactionally_with_extension::<_, _, SqliteClientError>(|db, ext| {
+            let id = propose_in_tx(db, account, &tip)?;
+            ext.execute(
+                "INSERT INTO ext_operations (payment, note) VALUES (?1, 'proposed')",
+                [id],
+            )?;
+            Ok(id)
+        })
+        .unwrap();
+    assert_eq!(ext_rows(&db), 1);
+    assert_eq!(spendable(&db, account), 0);
+
+    // Cancelling in a transaction that then fails keeps the reservation.
+    let failed: Result<(), SqliteClientError> = db.transactionally_with_extension(|db, ext| {
+        assert!(db.cancel_pq_transparent_payment_in_tx(id)?);
+        ext.execute(
+            "INSERT INTO ext_operations (payment, note) VALUES (?1, 'fail')",
+            [id],
+        )?;
+        Ok(())
+    });
+    assert!(failed.is_err());
+    assert!(db.get_pq_payment(id).unwrap().is_some());
+    assert_eq!(spendable(&db, account), 0);
+    db.transactionally_with_extension::<_, _, SqliteClientError>(|db, ext| {
+        assert!(db.cancel_pq_transparent_payment_in_tx(id)?);
+        ext.execute("DELETE FROM ext_operations WHERE payment = ?1", [id])?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(db.get_pq_payment(id).unwrap().is_none());
+    assert_eq!(spendable(&db, account), 1);
+    assert_eq!(ext_rows(&db), 0);
+}
+
+#[test]
+fn inspection_lists_current_and_historical_payments() {
+    let (_file, mut db, account, tip, funding) = funded();
+    let id = db
+        .transactionally_with_extension::<_, _, SqliteClientError>(|db, _| {
+            propose_in_tx(db, account, &tip)
+        })
+        .unwrap();
+    let envelope = db.pq_payment_envelope(id).unwrap().unwrap();
+    let current = db.get_pq_payment(id).unwrap().unwrap();
+    assert_eq!(current.account, account);
+    assert!(current.envelope_retained);
+    assert_eq!(
+        current.envelope_digest,
+        Some(<[u8; 32]>::from(Sha256::digest(&envelope)))
+    );
+    assert!(!current.signed);
+    assert_eq!(current.signed_tx_digest, None);
+    assert_eq!(current.txid, None);
+    assert_eq!(current.reserved_outpoints, 1);
+    assert_eq!(current.locked_notes, 0);
+    assert_eq!(current.hold_active, Some(true));
+    assert!(current.expiry_height.is_some());
+
+    // A payment signed before `pq_transparent_key_path_reset` keeps only its signed bytes,
+    // and its expiry is long past.
+    let historical = uuid::Uuid::from_bytes([0xff; 16]);
+    let id_ref = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    db.conn
+        .execute(
+            "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope, signed_tx)
+             VALUES (?1, ?2, 2, X'', X'01')",
+            params![historical, id_ref],
+        )
+        .unwrap();
+    let old = db.get_pq_payment(historical).unwrap().unwrap();
+    assert!(old.signed);
+    assert!(!old.envelope_retained);
+    assert_eq!(old.envelope_digest, None);
+    assert_eq!(old.signed_tx_digest, Some(Sha256::digest([1u8]).into()));
+    assert_eq!(old.txid, None);
+    assert_eq!(old.expiry_height, Some(2.into()));
+    assert_eq!(db.pq_payment_envelope(historical).unwrap(), None);
+
+    // Both are listed, page by page, and the account filter applies.
+    let all = db.list_pq_payments(Some(account), None, 10).unwrap();
+    assert_eq!(all.len(), 2);
+    let first = db.list_pq_payments(None, None, 1).unwrap();
+    let second = db.list_pq_payments(None, Some(first[0].id), 1).unwrap();
+    assert_eq!(second.len(), 1);
+    assert_ne!(first[0].id, second[0].id);
+    assert!(
+        db.list_pq_payments(None, Some(second[0].id), 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.list_pq_payments(Some(AccountUuid::from_uuid(uuid::Uuid::nil())), None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(db.get_pq_payment(uuid::Uuid::nil()).unwrap().is_none());
+
+    // Funding resolves the reserved coin's retained transaction, which spendable coin
+    // listing no longer offers.
+    assert_eq!(spendable(&db, account), 0);
+    let resolved = db.pq_payment_funding(id).unwrap();
+    assert_eq!(resolved.transactions.len(), 1);
+    assert_eq!(resolved.transactions[0].txid(), funding);
+    assert!(resolved.missing.is_empty());
+    // The saved request accepts exactly that funding.
+    let target = BlockHeight::from_u32(13);
+    pczt::v3::Pczt::parse(&envelope, &network(), target)
+        .unwrap()
+        .verify_spent_coins(&resolved.transactions)
+        .unwrap();
+    // A reserved outpoint the wallet holds no transaction for is reported missing.
+    db.conn
+        .execute(
+            "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+             VALUES (?1, 3, ?2)",
+            params![[9u8; 32], historical],
+        )
+        .unwrap();
+    let unresolved = db.pq_payment_funding(historical).unwrap();
+    assert!(unresolved.transactions.is_empty());
+    assert_eq!(
+        unresolved.missing,
+        vec![transparent::bundle::OutPoint::new([9; 32], 3)]
+    );
+    assert!(matches!(
+        db.pq_payment_funding(uuid::Uuid::nil()),
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::UnknownPayment
+        ))
+    ));
+}

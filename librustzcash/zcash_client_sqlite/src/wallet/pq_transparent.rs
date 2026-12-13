@@ -46,8 +46,12 @@ pub use coins::SpendablePqTransparentCoin;
 mod notes;
 pub(super) mod proposals;
 mod selection;
+#[cfg(feature = "transaction-scoped-pq")]
+mod tx_scoped;
 #[cfg(feature = "orchard")]
 pub use selection::MAX_SHIELDED_COINS;
+#[cfg(feature = "transaction-scoped-pq")]
+pub use tx_scoped::{PqPaymentFunding, PqPaymentSummary};
 
 /// The result of requesting a receive address.
 ///
@@ -217,9 +221,27 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL: crate::util::Clock, R: rand_co
         birthday: &zcash_client_backend::data_api::AccountBirthday,
         key_source: Option<&str>,
     ) -> Result<(AccountUuid, zcash_keys::keys::UnifiedSpendingKey), SqliteClientError> {
+        self.transactionally(|db| {
+            db.create_account_from_new_seed_within(account_name, seed, birthday, key_source)
+        })
+    }
+}
+
+impl<P: Parameters, CL: crate::util::Clock, R: rand_core::Rng>
+    WalletDb<crate::SqlTransaction<'_>, &P, CL, R>
+{
+    /// [`WalletDb::create_account_from_new_seed`] in the caller's wallet transaction.
+    pub(super) fn create_account_from_new_seed_within(
+        &mut self,
+        account_name: &str,
+        seed: &secrecy::SecretVec<u8>,
+        birthday: &zcash_client_backend::data_api::AccountBirthday,
+        key_source: Option<&str>,
+    ) -> Result<(AccountUuid, zcash_keys::keys::UnifiedSpendingKey), SqliteClientError> {
         use zcash_client_backend::data_api::{Account, WalletWrite};
 
-        self.transactionally(|db| {
+        let db = self;
+        {
             let existing_accounts = wallet::get_account_ids(db.conn.0)?;
             let (account, usk) = db.import_account_hd(
                 account_name,
@@ -239,7 +261,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL: crate::util::Clock, R: rand_co
                 false,
             )?;
             Ok((account.id(), usk))
-        })
+        }
     }
 }
 
@@ -476,6 +498,8 @@ mod tests {
     #[cfg(feature = "lightwalletd-tonic-transport")]
     mod discovery_tip;
     mod legacy_reservations;
+    #[cfg(feature = "transaction-scoped-pq")]
+    mod tx_scoped;
 
     use super::*;
     use crate::{

@@ -61,6 +61,34 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             return Err(PqTransparentWalletError::Payment(PaymentError::InvalidOutput).into());
         }
         self.transactionally(|db| {
+            db.propose_ironwood_payment_within(
+                account,
+                indexed_tip,
+                recipient,
+                amount,
+                confirmations,
+                rule,
+            )
+        })
+    }
+}
+
+impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
+    /// [`WalletDb::propose_ironwood_payment`] in the caller's wallet transaction.
+    pub(super) fn propose_ironwood_payment_within(
+        &mut self,
+        account: AccountUuid,
+        indexed_tip: &BlockId,
+        recipient: &Destination,
+        amount: PaymentAmount,
+        confirmations: ConfirmationsPolicy,
+        rule: &FeeRule,
+    ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
+        if !matches!(recipient, Destination::PqTransparent(_)) {
+            return Err(PqTransparentWalletError::Payment(PaymentError::InvalidOutput).into());
+        }
+        let db = self;
+        {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
             let id = wallet::get_account_ref(conn, account)?.0;
@@ -160,7 +188,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 rusqlite::params![u32::from(anchor_height), hash.0, proposal],
             )?;
             Ok((proposal, quote))
-        })
+        }
     }
 }
 

@@ -722,3 +722,170 @@ fn broadcast_over_any_index_returns_the_stored_bytes_and_keeps_its_checks() {
         assert_eq!(raw, stored);
     }
 }
+
+/// The Ironwood-funded payment composed with application records in one transaction.
+#[cfg(feature = "transaction-scoped-pq")]
+mod tx_scoped {
+    use super::*;
+    use sha2::Digest as _;
+
+    fn ext_rows(conn: &Connection) -> i64 {
+        conn.query_row("SELECT count(*) FROM ext_operations", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn proposal_and_signed_store_commit_or_roll_back_with_extension_rows() {
+        let (mut st, keys, tip) = funded();
+        let to = recipient(&st, &keys);
+        let account = st.test_account().unwrap().id();
+        let network = *st.network();
+        let target = tip_target(&tip);
+        st.wallet_mut()
+            .db_mut()
+            .conn
+            .execute_batch(
+                "CREATE TABLE ext_operations (
+                 payment BLOB NOT NULL, note TEXT NOT NULL CHECK(note != 'fail'))",
+            )
+            .unwrap();
+        fn propose_in<CL, R>(
+            db: &mut WalletDb<crate::SqlTransaction<'_>, &LocalNetwork, CL, R>,
+            account: crate::AccountUuid,
+            tip: &BlockId,
+            to: &Destination,
+        ) -> Result<(uuid::Uuid, QuotedPayment), SqliteClientError> {
+            db.propose_ironwood_payment_in_tx(
+                account,
+                tip,
+                to,
+                PaymentAmount::Exact(Zatoshis::const_from_u64(AMOUNT)),
+                ConfirmationsPolicy::MIN,
+                &FeeRule::standard(),
+            )
+        }
+
+        // A failing extension write leaves the note unlocked and no payment saved.
+        let failed: Result<(), SqliteClientError> = st
+            .wallet_mut()
+            .db_mut()
+            .transactionally_with_extension(|db, ext| {
+                let (id, _) = propose_in(db, account, &tip, &to)?;
+                ext.execute(
+                    "INSERT INTO ext_operations (payment, note) VALUES (?1, 'fail')",
+                    [id],
+                )?;
+                Ok(())
+            });
+        assert!(failed.is_err());
+        assert_eq!(locks(&st.wallet().db().conn), vec![(None, None)]);
+        assert!(
+            st.wallet()
+                .db()
+                .list_pq_payments(None, None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(spendable(&st).into_u64(), NOTE);
+
+        let (id, quote) = st
+            .wallet_mut()
+            .db_mut()
+            .transactionally_with_extension::<_, _, SqliteClientError>(|db, ext| {
+                let (id, quote) = propose_in(db, account, &tip, &to)?;
+                ext.execute(
+                    "INSERT INTO ext_operations (payment, note) VALUES (?1, 'proposed')",
+                    [id],
+                )?;
+                Ok((id, quote))
+            })
+            .unwrap();
+        let db = st.wallet().db();
+        assert_eq!(ext_rows(&db.conn), 1);
+        let summary = db.get_pq_payment(id).unwrap().unwrap();
+        assert_eq!(summary.locked_notes, 1);
+        assert_eq!(summary.reserved_outpoints, 0);
+        assert!(summary.ironwood_anchor_height.is_some());
+        assert!(!summary.signed);
+        // Notes need no transparent funding.
+        let funding = db.pq_payment_funding(id).unwrap();
+        assert!(funding.transactions.is_empty() && funding.missing.is_empty());
+
+        // Prove and sign outside any wallet transaction.
+        let mut signed = Pczt::parse(&quote.pczt.serialize(), &network, target).unwrap();
+        signed.finalize_io().unwrap();
+        signed
+            .prove(&ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
+            .unwrap();
+        let sk = OrchardPoolTester::usk_to_sk(st.test_account().unwrap().usk());
+        signed
+            .sign_ironwood(&SpendAuthorizingKey::from(sk))
+            .unwrap();
+        let reply = signed.serialize();
+
+        let failed: Result<(), SqliteClientError> = st
+            .wallet_mut()
+            .db_mut()
+            .transactionally_with_extension(|db, ext| {
+                db.store_signed_pq_transparent_payment_in_tx(id, &reply, &[])?;
+                ext.execute(
+                    "INSERT INTO ext_operations (payment, note) VALUES (?1, 'fail')",
+                    [id],
+                )?;
+                Ok(())
+            });
+        assert!(failed.is_err());
+        let summary = st.wallet().db().get_pq_payment(id).unwrap().unwrap();
+        assert!(!summary.signed);
+        assert_eq!(summary.signed_tx_digest, None);
+        assert_eq!(
+            locks(&st.wallet().db().conn),
+            vec![(
+                Some(*proposals::lock_owner(id).as_bytes()),
+                Some(u32::from(quote.pczt.expiry_height()))
+            )]
+        );
+
+        st.wallet_mut()
+            .db_mut()
+            .transactionally_with_extension::<_, _, SqliteClientError>(|db, ext| {
+                db.store_signed_pq_transparent_payment_in_tx(id, &reply, &[])?;
+                ext.execute(
+                    "INSERT INTO ext_operations (payment, note) VALUES (?1, 'signed')",
+                    [id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let db = st.wallet().db();
+        assert_eq!(ext_rows(&db.conn), 2);
+        let summary = db.get_pq_payment(id).unwrap().unwrap();
+        assert!(summary.signed);
+        let raw: Vec<u8> = db
+            .conn
+            .query_row(
+                "SELECT signed_tx FROM pq_transparent_proposals WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let tx = Transaction::read(raw.as_slice(), BranchId::Nu8).unwrap();
+        assert_eq!(summary.txid, Some(tx.txid()));
+        assert_eq!(
+            summary.signed_tx_digest,
+            Some(sha2::Sha256::digest(&raw).into())
+        );
+        assert_eq!(
+            summary.signed_reply_digest,
+            Some(sha2::Sha256::digest(&reply).into())
+        );
+        assert_eq!(db.list_pq_payments(None, None, 10).unwrap(), vec![summary]);
+        // A signed payment cannot be cancelled in a transaction either.
+        assert!(
+            !st.wallet_mut()
+                .db_mut()
+                .transactionally(|db| db.cancel_pq_transparent_payment_in_tx(id))
+                .unwrap()
+        );
+    }
+}

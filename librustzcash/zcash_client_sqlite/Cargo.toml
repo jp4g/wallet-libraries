@@ -215,6 +215,12 @@ zewif = [
   "zcash_keys/unstable",
 ]
 
+## Exposes PQ transparent payment and new-seed account entry points that run inside a
+## caller's `WalletDb::transactionally_with_extension` transaction, bounded read-only
+## inspection of saved PQ payments, and offline funding resolution for a saved payment.
+## Purely additive: with it off, the crate's API and behaviour are unchanged.
+transaction-scoped-pq = []
+
 ## Enables `serde` derives for certain types.
 serde = ["dep:serde", "uuid/serde"]
 

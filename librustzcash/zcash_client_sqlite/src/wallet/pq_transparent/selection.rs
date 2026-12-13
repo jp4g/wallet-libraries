@@ -24,6 +24,43 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::consensus::{BlockHeight, NetworkConstants, Parameters};
 
+impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
+    /// [`WalletDb::propose_pq_transparent_spend`] in the caller's wallet transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn propose_pq_transparent_spend_within(
+        &mut self,
+        account: AccountUuid,
+        indexed_tip: &BlockId,
+        mut legacy_inputs: Vec<SelectedCoin>,
+        recipient: &Destination,
+        amount: PaymentAmount,
+        confirmations: ConfirmationsPolicy,
+        rule: &FeeRule,
+    ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
+        if legacy_inputs
+            .iter()
+            .any(|c| !matches!(c, SelectedCoin::Legacy { .. }))
+        {
+            return Err(PqTransparentWalletError::Payment(PaymentError::InvalidInput).into());
+        }
+        let conn = self.conn.0;
+        let target = active_target(conn, self.params)?;
+        let id = wallet::get_account_ref(conn, account)?.0;
+        select_and_reserve(
+            conn,
+            self.params,
+            id,
+            target,
+            indexed_tip,
+            &mut legacy_inputs,
+            recipient,
+            amount,
+            coins::min_confirmations(confirmations, false),
+            rule,
+        )
+    }
+}
+
 impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
     /// Selects PQ transparent receipts with the confirmations `confirmations` requires of
     /// transparent coins, at the supplied indexed tip. Legacy coins chosen by the wallet's
@@ -38,7 +75,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         account: AccountUuid,
 
         indexed_tip: &BlockId,
-        mut legacy_inputs: Vec<SelectedCoin>,
+        legacy_inputs: Vec<SelectedCoin>,
         recipient: &Destination,
         amount: PaymentAmount,
         confirmations: ConfirmationsPolicy,
@@ -51,19 +88,13 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             return Err(PqTransparentWalletError::Payment(PaymentError::InvalidInput).into());
         }
         self.transactionally(|db| {
-            let conn = db.conn.0;
-            let target = active_target(conn, db.params)?;
-            let id = wallet::get_account_ref(conn, account)?.0;
-            select_and_reserve(
-                conn,
-                db.params,
-                id,
-                target,
+            db.propose_pq_transparent_spend_within(
+                account,
                 indexed_tip,
-                &mut legacy_inputs,
+                legacy_inputs,
                 recipient,
                 amount,
-                coins::min_confirmations(confirmations, false),
+                confirmations,
                 rule,
             )
         })
