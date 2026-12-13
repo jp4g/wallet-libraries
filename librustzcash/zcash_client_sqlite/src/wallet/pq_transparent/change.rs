@@ -989,25 +989,9 @@ mod tests {
             TransparentLedgerMode, TransparentLedgerWrite,
         };
 
-        fn ext_table(wallet: &Wallet) {
-            wallet
-                .db
-                .conn
-                .execute_batch(
-                    "CREATE TABLE ext_operations (
-                     payment BLOB NOT NULL, note TEXT NOT NULL CHECK(note != 'fail'))",
-                )
-                .unwrap();
-        }
-
-        fn is_check_failure<T>(result: &Result<T, SqliteClientError>) -> bool {
-            matches!(
-                result,
-                Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(e, Some(message))))
-                    if e.code == rusqlite::ErrorCode::ConstraintViolation
-                        && message.contains("note != 'fail'")
-            )
-        }
+        use crate::wallet::pq_transparent::tests::tx_scoped::{
+            create_ext_table, ext_rows, is_ext_check_failure,
+        };
 
         fn runtime() -> tokio::runtime::Runtime {
             tokio::runtime::Builder::new_current_thread()
@@ -1023,7 +1007,7 @@ mod tests {
         #[test]
         fn a_failed_extension_write_undoes_the_signed_store_and_key_issuance() {
             let mut wallet = Wallet::with_coins(&[4_000_000]);
-            ext_table(&wallet);
+            create_ext_table(&wallet.db.conn);
             // The payment pays the account's unissued key 9, which signing marks issued.
             let recipient = Destination::PqTransparent(wallet.receiver(9));
             let (id, payment) = wallet.propose(
@@ -1041,7 +1025,7 @@ mod tests {
                     )?;
                     Ok(())
                 });
-            assert!(is_check_failure(&failed));
+            assert!(is_ext_check_failure(&failed));
             assert!(!wallet.key_flags()[9].0);
             let summary = wallet.db.get_pq_payment(id).unwrap().unwrap();
             assert!(!summary.is_signed());
@@ -1122,7 +1106,7 @@ mod tests {
         #[test]
         fn a_policy_change_during_admission_refuses_the_final_commit() {
             let mut wallet = Wallet::with_coins(&[4_000_000]);
-            ext_table(&wallet);
+            create_ext_table(&wallet.db.conn);
             wallet.db.transparent_ledger_mode = Some(TransparentLedgerMode::Public);
             let (id, payment) = wallet.draft();
             wallet.sign_and_store(id, &payment);
@@ -1156,11 +1140,7 @@ mod tests {
                 refused,
                 Err(SqliteClientError::StaleTransparentPolicy { .. })
             ));
-            let attempts: i64 = wallet
-                .db
-                .conn
-                .query_row("SELECT count(*) FROM ext_operations", [], |row| row.get(0))
-                .unwrap();
+            let attempts = ext_rows(&wallet.db.conn);
             assert_eq!(attempts, 0);
         }
 

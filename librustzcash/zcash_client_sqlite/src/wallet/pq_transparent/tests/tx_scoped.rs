@@ -17,25 +17,32 @@ type Db = WalletDb<
     zcash_client_backend::data_api::testing::TestRng,
 >;
 
-const EXT_TABLE: &str = "CREATE TABLE ext_operations (
-    payment BLOB NOT NULL, note TEXT NOT NULL CHECK(note != 'fail'))";
+/// Creates the test extension table, whose CHECK constraint refuses the note `fail`.
+pub(crate) fn create_ext_table(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "CREATE TABLE ext_operations (
+         payment BLOB NOT NULL, note TEXT NOT NULL CHECK(note != 'fail'))",
+    )
+    .unwrap();
+}
 
 /// Whether `result` failed on the extension table's CHECK constraint, not on an engine error.
-fn is_check_failure<T>(result: &Result<T, SqliteClientError>) -> bool {
+pub(crate) fn is_ext_check_failure<T>(result: &Result<T, SqliteClientError>) -> bool {
     matches!(
         result,
-        Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(e, _)))
+        Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(e, Some(message))))
             if e.code == rusqlite::ErrorCode::ConstraintViolation
+                && message.contains("note != 'fail'")
     )
 }
 
-fn ext_rows(db: &Db) -> i64 {
-    db.conn
-        .query_row("SELECT count(*) FROM ext_operations", [], |row| row.get(0))
+/// The number of extension rows.
+pub(crate) fn ext_rows(conn: &rusqlite::Connection) -> i64 {
+    conn.query_row("SELECT count(*) FROM ext_operations", [], |row| row.get(0))
         .unwrap()
 }
 
-/// A wallet whose new-seed account was created together with an extension row, has
+/// A wallet whose new-seed account has
 /// discovered its PQ keys at block 12, and holds one 4 ZEC PQ coin.
 fn funded() -> (
     tempfile::NamedTempFile,
@@ -48,50 +55,18 @@ fn funded() -> (
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
     WalletMigrator::new().init_or_migrate(&mut db).unwrap();
-    db.conn.execute_batch(EXT_TABLE).unwrap();
+    create_ext_table(&db.conn);
     let seed = SecretVec::new(vec![42; 32]);
     let birthday =
         AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
 
-    // A failing extension write undoes the account too.
-    let failed: Result<_, SqliteClientError> = db.transactionally_with_extension(|db, ext| {
-        let (account, _) =
-            db.create_account_from_new_seed_in_tx("Regtest", &seed, &birthday, None)?;
-        ext.execute(
-            "INSERT INTO ext_operations (payment, note) VALUES (?1, 'fail')",
-            [account.expose_uuid()],
-        )?;
-        Ok(account)
-    });
-    assert!(is_check_failure(&failed));
-    assert!(wallet::get_account_ids(&db.conn).unwrap().is_empty());
-    assert_eq!(ext_rows(&db), 0);
-
     let account = db
-        .transactionally_with_extension::<_, _, SqliteClientError>(|db, ext| {
-            let (account, _) =
-                db.create_account_from_new_seed_in_tx("Regtest", &seed, &birthday, None)?;
-            ext.execute(
-                "INSERT INTO ext_operations (payment, note) VALUES (?1, 'account')",
-                [account.expose_uuid()],
-            )?;
-            Ok(account)
+        .transactionally(|db| {
+            db.create_account_from_new_seed_in_tx("Regtest", &seed, &birthday, None)
+                .map(|(account, _)| account)
         })
         .unwrap();
-    assert_eq!(ext_rows(&db), 1);
-    db.conn.execute("DELETE FROM ext_operations", []).unwrap();
-    // A new seed may issue before its first scan.
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
-    let skip: bool = db
-        .conn
-        .query_row(
-            "SELECT NOT initial_scan_required FROM pq_transparent_accounts WHERE account_id=?1",
-            [id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(skip);
-
     db.update_chain_tip(12.into()).unwrap();
     let mut signer = SeedPqSigner::new(&seed, &network, 13.into()).unwrap();
     provision_through(&mut db, account, &mut signer, 10);
@@ -156,10 +131,10 @@ fn a_failed_extension_write_rolls_back_the_reservation() {
         )?;
         Ok(())
     });
-    assert!(is_check_failure(&failed));
+    assert!(is_ext_check_failure(&failed));
     assert!(db.list_pq_payments(None, None, 10).unwrap().is_empty());
     assert_eq!(spendable(&db, account), 1);
-    assert_eq!(ext_rows(&db), 0);
+    assert_eq!(ext_rows(&db.conn), 0);
 
     let id = db
         .transactionally_with_extension::<_, _, SqliteClientError>(|db, ext| {
@@ -171,7 +146,7 @@ fn a_failed_extension_write_rolls_back_the_reservation() {
             Ok(id)
         })
         .unwrap();
-    assert_eq!(ext_rows(&db), 1);
+    assert_eq!(ext_rows(&db.conn), 1);
     assert_eq!(spendable(&db, account), 0);
 
     // Cancelling in a transaction that then fails keeps the reservation.
@@ -183,7 +158,7 @@ fn a_failed_extension_write_rolls_back_the_reservation() {
         )?;
         Ok(())
     });
-    assert!(is_check_failure(&failed));
+    assert!(is_ext_check_failure(&failed));
     assert!(db.get_pq_payment(id).unwrap().is_some());
     assert_eq!(spendable(&db, account), 0);
     db.transactionally_with_extension::<_, _, SqliteClientError>(|db, ext| {
@@ -194,7 +169,7 @@ fn a_failed_extension_write_rolls_back_the_reservation() {
     .unwrap();
     assert!(db.get_pq_payment(id).unwrap().is_none());
     assert_eq!(spendable(&db, account), 1);
-    assert_eq!(ext_rows(&db), 0);
+    assert_eq!(ext_rows(&db.conn), 0);
 }
 
 #[test]
@@ -326,7 +301,7 @@ fn an_engine_error_after_extension_and_engine_writes_rolls_back_both() {
     drop(db);
     // Neither write survives, as a reopened handle shows.
     let db = open(&file);
-    assert_eq!(ext_rows(&db), 0);
+    assert_eq!(ext_rows(&db.conn), 0);
     assert!(db.list_pq_payments(None, None, 10).unwrap().is_empty());
     assert_eq!(spendable(&db, account), 1);
 }
@@ -346,7 +321,7 @@ fn committed_payments_and_extension_rows_survive_reopening() {
         .unwrap();
     drop(db);
     let db = open(&file);
-    assert_eq!(ext_rows(&db), 1);
+    assert_eq!(ext_rows(&db.conn), 1);
     assert_eq!(
         db.get_pq_payment(id).unwrap().unwrap().reserved_outpoints,
         1
@@ -682,4 +657,53 @@ fn a_summary_reports_the_hold_at_the_expiry_and_settlement_boundaries() {
     // With no known tip the hold is unknown.
     assert_eq!(set(&db, e, true, None), None);
     let _ = &mut db;
+}
+
+#[test]
+fn a_new_seed_account_commits_or_rolls_back_with_the_extension() {
+    let network = network();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+    WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+    create_ext_table(&db.conn);
+    let seed = SecretVec::new(vec![42; 32]);
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+    // A failing extension write undoes the account too.
+    let failed: Result<_, SqliteClientError> = db.transactionally_with_extension(|db, ext| {
+        let (account, _) =
+            db.create_account_from_new_seed_in_tx("Regtest", &seed, &birthday, None)?;
+        ext.execute(
+            "INSERT INTO ext_operations (payment, note) VALUES (?1, 'fail')",
+            [account.expose_uuid()],
+        )?;
+        Ok(account)
+    });
+    assert!(is_ext_check_failure(&failed));
+    assert!(wallet::get_account_ids(&db.conn).unwrap().is_empty());
+    assert_eq!(ext_rows(&db.conn), 0);
+
+    let account = db
+        .transactionally_with_extension::<_, _, SqliteClientError>(|db, ext| {
+            let (account, _) =
+                db.create_account_from_new_seed_in_tx("Regtest", &seed, &birthday, None)?;
+            ext.execute(
+                "INSERT INTO ext_operations (payment, note) VALUES (?1, 'account')",
+                [account.expose_uuid()],
+            )?;
+            Ok(account)
+        })
+        .unwrap();
+    assert_eq!(ext_rows(&db.conn), 1);
+    // A new seed may issue before its first scan.
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    let skip: bool = db
+        .conn
+        .query_row(
+            "SELECT NOT initial_scan_required FROM pq_transparent_accounts WHERE account_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(skip);
 }

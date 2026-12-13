@@ -52,7 +52,10 @@ fn funded() -> (State, Vec<PqPublicKeyRecord>, BlockId) {
     funded_with_notes(1, NOTE)
 }
 
-fn funded_with_notes(count: usize, value: u64) -> (State, Vec<PqPublicKeyRecord>, BlockId) {
+/// A wallet with `count` received Ironwood notes of `value` and a few blocks above them for
+/// witness checkpoints, with no PQ transparent account state, and the indexed tip at the
+/// wallet's tip.
+fn ironwood_wallet(count: usize, value: u64) -> (State, BlockId) {
     let activation = BlockHeight::from_u32(100_000);
     let network = LocalNetwork {
         nu7: Some(activation),
@@ -80,7 +83,21 @@ fn funded_with_notes(count: usize, value: u64) -> (State, Vec<PqPublicKeyRecord>
         st.scan_cached_blocks(h, 1);
         tip = h;
     }
+    let hash = wallet::get_block_hash(&st.wallet().db().conn, tip)
+        .unwrap()
+        .unwrap();
+    let indexed = BlockId {
+        height: u32::from(tip).into(),
+        hash: hash.0.to_vec(),
+    };
+    (st, indexed)
+}
 
+/// [`ironwood_wallet`] whose account has provisioned keys 0 to 9 and discovered them at the tip.
+fn funded_with_notes(count: usize, value: u64) -> (State, Vec<PqPublicKeyRecord>, BlockId) {
+    let (mut st, indexed) = ironwood_wallet(count, value);
+    let network = *st.network();
+    let tip = BlockHeight::from_u32(indexed.height as u32);
     let account = st.test_account().unwrap().id();
     let seed = secrecy::SecretVec::new(st.test_seed().unwrap().expose_secret().clone());
     let mut signer = SeedPqSigner::new(&seed, &network, tip + 1).unwrap();
@@ -94,11 +111,6 @@ fn funded_with_notes(count: usize, value: u64) -> (State, Vec<PqPublicKeyRecord>
         .unwrap();
     let db = st.wallet_mut().db_mut();
     super::tests::provision_through(db, account, &mut signer, 10);
-    let hash = wallet::get_block_hash(&db.conn, tip).unwrap().unwrap();
-    let indexed = BlockId {
-        height: u32::from(tip).into(),
-        hash: hash.0.to_vec(),
-    };
     // Discovery has scanned the account's whole history up to the tip.
     let account_id = wallet::get_account_ref(&db.conn, account).unwrap().0;
     let scan = coverage::Scan::begin(&db.conn, &network, account_id, &indexed).unwrap();
@@ -109,6 +121,21 @@ fn funded_with_notes(count: usize, value: u64) -> (State, Vec<PqPublicKeyRecord>
         )
         .unwrap();
     (st, keys, indexed)
+}
+
+/// Proves a saved Ironwood-funded payment and signs it with the account's key, returning the
+/// signer's serialized reply.
+fn ironwood_reply(st: &State, quote: &QuotedPayment, tip: &BlockId) -> Vec<u8> {
+    let mut signed = Pczt::parse(&quote.pczt.serialize(), st.network(), tip_target(tip)).unwrap();
+    signed.finalize_io().unwrap();
+    signed
+        .prove(&ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
+        .unwrap();
+    let sk = OrchardPoolTester::usk_to_sk(st.test_account().unwrap().usk());
+    signed
+        .sign_ironwood(&SpendAuthorizingKey::from(sk))
+        .unwrap();
+    signed.serialize()
 }
 
 /// A post-quantum address of the account's own, which the payment pays.
@@ -451,19 +478,9 @@ fn another_spend_of_the_note_blocks_broadcast() {
     let (mut st, keys, tip) = funded();
     let to = recipient(&st, &keys);
     let (id, quote) = propose(&mut st, &tip, &to).unwrap();
-    let network = *st.network();
-    let target = tip_target(&tip);
-    let mut signed = Pczt::parse(&quote.pczt.serialize(), &network, target).unwrap();
-    signed.finalize_io().unwrap();
-    signed
-        .prove(&ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
-        .unwrap();
-    let sk = OrchardPoolTester::usk_to_sk(st.test_account().unwrap().usk());
-    signed
-        .sign_ironwood(&SpendAuthorizingKey::from(sk))
-        .unwrap();
+    let reply = ironwood_reply(&st, &quote, &tip);
     let db = st.wallet_mut().db_mut();
-    db.store_signed_pq_transparent_payment(id, &signed.serialize(), &[])
+    db.store_signed_pq_transparent_payment(id, &reply, &[])
         .unwrap();
 
     // Another transaction spends the note too. While it has expired unmined, it does not
@@ -478,7 +495,7 @@ fn another_spend_of_the_note_blocks_broadcast() {
         .execute(
             "INSERT INTO transactions (txid, expiry_height, min_observed_height)
              VALUES (?1, ?2, ?2)",
-            params![[9u8; 32], u32::from(target) - 1],
+            params![[9u8; 32], u32::from(tip_target(&tip)) - 1],
         )
         .unwrap();
     db.conn
@@ -650,19 +667,9 @@ fn broadcast_over_any_index_returns_the_stored_bytes_and_keeps_its_checks() {
     let (mut st, keys, tip) = funded();
     let to = recipient(&st, &keys);
     let (id, quote) = propose(&mut st, &tip, &to).unwrap();
-    let network = *st.network();
-    let target = tip_target(&tip);
-    let mut signed = Pczt::parse(&quote.pczt.serialize(), &network, target).unwrap();
-    signed.finalize_io().unwrap();
-    signed
-        .prove(&ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
-        .unwrap();
-    let sk = OrchardPoolTester::usk_to_sk(st.test_account().unwrap().usk());
-    signed
-        .sign_ironwood(&SpendAuthorizingKey::from(sk))
-        .unwrap();
+    let reply = ironwood_reply(&st, &quote, &tip);
     let db = st.wallet_mut().db_mut();
-    db.store_signed_pq_transparent_payment(id, &signed.serialize(), &[])
+    db.store_signed_pq_transparent_payment(id, &reply, &[])
         .unwrap();
     let stored: Vec<u8> = db
         .conn
@@ -729,26 +736,16 @@ mod tx_scoped {
     use super::*;
     use sha2::Digest as _;
 
-    fn ext_rows(conn: &Connection) -> i64 {
-        conn.query_row("SELECT count(*) FROM ext_operations", [], |row| row.get(0))
-            .unwrap()
-    }
+    use crate::wallet::pq_transparent::tests::tx_scoped::{
+        create_ext_table, ext_rows, is_ext_check_failure,
+    };
 
     #[test]
     fn proposal_and_signed_store_commit_or_roll_back_with_extension_rows() {
         let (mut st, keys, tip) = funded();
         let to = recipient(&st, &keys);
         let account = st.test_account().unwrap().id();
-        let network = *st.network();
-        let target = tip_target(&tip);
-        st.wallet_mut()
-            .db_mut()
-            .conn
-            .execute_batch(
-                "CREATE TABLE ext_operations (
-                 payment BLOB NOT NULL, note TEXT NOT NULL CHECK(note != 'fail'))",
-            )
-            .unwrap();
+        create_ext_table(&st.wallet().db().conn);
         fn propose_in<CL, R>(
             db: &mut WalletDb<crate::SqlTransaction<'_>, &LocalNetwork, CL, R>,
             account: crate::AccountUuid,
@@ -778,11 +775,7 @@ mod tx_scoped {
                 )?;
                 Ok(())
             });
-        assert!(matches!(
-            failed,
-            Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(ref e, _)))
-                if e.code == rusqlite::ErrorCode::ConstraintViolation
-        ));
+        assert!(is_ext_check_failure(&failed));
         assert_eq!(locks(&st.wallet().db().conn), vec![(None, None)]);
         assert!(
             st.wallet()
@@ -817,16 +810,7 @@ mod tx_scoped {
         assert!(funding.transactions.is_empty() && funding.missing.is_empty());
 
         // Prove and sign outside any wallet transaction.
-        let mut signed = Pczt::parse(&quote.pczt.serialize(), &network, target).unwrap();
-        signed.finalize_io().unwrap();
-        signed
-            .prove(&ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
-            .unwrap();
-        let sk = OrchardPoolTester::usk_to_sk(st.test_account().unwrap().usk());
-        signed
-            .sign_ironwood(&SpendAuthorizingKey::from(sk))
-            .unwrap();
-        let reply = signed.serialize();
+        let reply = ironwood_reply(&st, &quote, &tip);
 
         let failed: Result<(), SqliteClientError> = st
             .wallet_mut()
@@ -839,11 +823,7 @@ mod tx_scoped {
                 )?;
                 Ok(())
             });
-        assert!(matches!(
-            failed,
-            Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(ref e, _)))
-                if e.code == rusqlite::ErrorCode::ConstraintViolation
-        ));
+        assert!(is_ext_check_failure(&failed));
         let summary = st.wallet().db().get_pq_payment(id).unwrap().unwrap();
         assert!(!summary.is_signed());
         assert_eq!(summary.signed_tx_digest, None);
@@ -902,19 +882,10 @@ mod tx_scoped {
 
     /// Proves and signs a saved Ironwood-funded payment with the account's key and stores it.
     fn sign_and_store(st: &mut State, id: uuid::Uuid, quote: &QuotedPayment, tip: &BlockId) {
-        let network = *st.network();
-        let mut signed = Pczt::parse(&quote.pczt.serialize(), &network, tip_target(tip)).unwrap();
-        signed.finalize_io().unwrap();
-        signed
-            .prove(&ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
-            .unwrap();
-        let sk = OrchardPoolTester::usk_to_sk(st.test_account().unwrap().usk());
-        signed
-            .sign_ironwood(&SpendAuthorizingKey::from(sk))
-            .unwrap();
+        let reply = ironwood_reply(st, quote, tip);
         st.wallet_mut()
             .db_mut()
-            .store_signed_pq_transparent_payment(id, &signed.serialize(), &[])
+            .store_signed_pq_transparent_payment(id, &reply, &[])
             .unwrap();
     }
 
@@ -1040,32 +1011,7 @@ mod tx_scoped {
     /// A funded wallet whose account never provisioned PQ transparent keys, so it has no PQ
     /// account state at all, and the indexed tip at the wallet's tip.
     fn unprovisioned() -> (State, BlockId) {
-        let activation = BlockHeight::from_u32(100_000);
-        let network = LocalNetwork {
-            nu7: Some(activation),
-            nu8: Some(activation),
-            ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-        };
-        let mut st = TestBuilder::new()
-            .with_network(network)
-            .with_data_store_factory(TestDbFactory::default())
-            .with_block_cache(BlockCache::new())
-            .with_account_from_sapling_activation(BlockHash([0; 32]))
-            .build();
-        let received = IronwoodFvk(OrchardPoolTester::test_account_fvk(&st));
-        let output = FakeCompactOutput::new(
-            &received,
-            AddressType::DefaultExternal,
-            Zatoshis::const_from_u64(NOTE),
-        );
-        let (h, _, _) = st.generate_next_block_multi(&[output]);
-        st.scan_cached_blocks(h, 1);
-        let mut tip = h;
-        for _ in 0..5 {
-            let (h, _) = st.generate_empty_block();
-            st.scan_cached_blocks(h, 1);
-            tip = h;
-        }
+        let (st, indexed) = ironwood_wallet(1, NOTE);
         let db = st.wallet().db();
         let rows: i64 = db
             .conn
@@ -1074,11 +1020,6 @@ mod tx_scoped {
             })
             .unwrap();
         assert_eq!(rows, 0);
-        let hash = wallet::get_block_hash(&db.conn, tip).unwrap().unwrap();
-        let indexed = BlockId {
-            height: u32::from(tip).into(),
-            hash: hash.0.to_vec(),
-        };
         (st, indexed)
     }
 
@@ -1396,14 +1337,6 @@ mod tx_scoped {
         assert_eq!(raw, stored);
     }
 
-    fn make_ext(conn: &Connection) {
-        conn.execute_batch(
-            "CREATE TABLE ext_operations (
-             payment BLOB NOT NULL, note TEXT NOT NULL CHECK(note != 'fail'))",
-        )
-        .unwrap();
-    }
-
     fn payments(conn: &Connection) -> i64 {
         conn.query_row("SELECT count(*) FROM pq_transparent_proposals", [], |r| {
             r.get(0)
@@ -1418,7 +1351,7 @@ mod tx_scoped {
         let account = st.test_account().unwrap().id();
         let (old, _) = propose_with(&mut st, &tip, &to, PqSenderDiscovery::IronwoodOnly).unwrap();
         let db = st.wallet_mut().db_mut();
-        make_ext(&db.conn);
+        create_ext_table(&db.conn);
         // The saved payment expires; its note lock stays until a proposal releases it.
         db.conn
             .execute(
