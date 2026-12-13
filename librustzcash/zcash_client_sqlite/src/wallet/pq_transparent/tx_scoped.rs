@@ -447,6 +447,10 @@ pub struct PqBroadcastAdmission {
     pub tx_digest: [u8; 32],
     /// The index tip the network checks observed.
     pub tip: BlockId,
+    /// The exact length in bytes of the signed transaction returned for broadcast, the same
+    /// bytes `txid` and `tx_digest` describe, so the closure can enforce a size limit before
+    /// recording an attempt.
+    pub tx_len: usize,
 }
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
@@ -512,6 +516,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 txid: candidate.txid,
                 tx_digest: Sha256::digest(&candidate.raw).into(),
                 tip: tip.clone(),
+                tx_len: candidate.raw.len(),
             };
             let recorded = record(ext, &admission)?;
             Ok((candidate.raw, recorded))

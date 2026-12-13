@@ -1011,6 +1011,7 @@ mod tx_scoped {
             <[u8; 32]>::from(sha2::Sha256::digest(&raw))
         );
         assert_eq!(admitted.tip, tip);
+        assert_eq!(admitted.tx_len, raw.len());
         assert_eq!(attempts(&db.conn), 1);
         assert_eq!(recorded_spends(&db.conn), 1);
 
