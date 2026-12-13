@@ -57,9 +57,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         confirmations: ConfirmationsPolicy,
         rule: &FeeRule,
     ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
-        if !matches!(recipient, Destination::PqTransparent(_)) {
-            return Err(PqTransparentWalletError::Payment(PaymentError::InvalidOutput).into());
-        }
+        check_ironwood_recipient(recipient)?;
         self.transactionally(|db| {
             db.propose_ironwood_payment_within(
                 account,
@@ -74,7 +72,8 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
 }
 
 impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
-    /// [`WalletDb::propose_ironwood_payment`] in the caller's wallet transaction.
+    /// [`WalletDb::propose_ironwood_payment`] in the caller's wallet transaction, after the
+    /// caller has run [`check_ironwood_recipient`].
     pub(super) fn propose_ironwood_payment_within(
         &mut self,
         account: AccountUuid,
@@ -84,9 +83,6 @@ impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R
         confirmations: ConfirmationsPolicy,
         rule: &FeeRule,
     ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
-        if !matches!(recipient, Destination::PqTransparent(_)) {
-            return Err(PqTransparentWalletError::Payment(PaymentError::InvalidOutput).into());
-        }
         let db = self;
         {
             let conn = db.conn.0;
@@ -190,6 +186,14 @@ impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R
             Ok((proposal, quote))
         }
     }
+}
+
+/// An Ironwood-funded payment pays only a PQ transparent address.
+pub(super) fn check_ironwood_recipient(recipient: &Destination) -> Result<(), SqliteClientError> {
+    if !matches!(recipient, Destination::PqTransparent(_)) {
+        return Err(PqTransparentWalletError::Payment(PaymentError::InvalidOutput).into());
+    }
+    Ok(())
 }
 
 /// The account's Orchard-protocol viewing key, whose internal address receives shielded

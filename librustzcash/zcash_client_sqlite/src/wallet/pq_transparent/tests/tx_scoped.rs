@@ -1,6 +1,7 @@
 //! The transaction-scoped payment entry points, payment inspection and funding resolution.
 
 use super::*;
+use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
 use zcash_client_backend::{
     pq_transparent::payment::{Destination, PaymentAmount},
@@ -18,6 +19,15 @@ type Db = WalletDb<
 
 const EXT_TABLE: &str = "CREATE TABLE ext_operations (
     payment BLOB NOT NULL, note TEXT NOT NULL CHECK(note != 'fail'))";
+
+/// Whether `result` failed on the extension table's CHECK constraint, not on an engine error.
+fn is_check_failure<T>(result: &Result<T, SqliteClientError>) -> bool {
+    matches!(
+        result,
+        Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(e, _)))
+            if e.code == rusqlite::ErrorCode::ConstraintViolation
+    )
+}
 
 fn ext_rows(db: &Db) -> i64 {
     db.conn
@@ -53,7 +63,7 @@ fn funded() -> (
         )?;
         Ok(account)
     });
-    assert!(failed.is_err());
+    assert!(is_check_failure(&failed));
     assert!(wallet::get_account_ids(&db.conn).unwrap().is_empty());
     assert_eq!(ext_rows(&db), 0);
 
@@ -146,7 +156,7 @@ fn a_failed_extension_write_rolls_back_the_reservation() {
         )?;
         Ok(())
     });
-    assert!(failed.is_err());
+    assert!(is_check_failure(&failed));
     assert!(db.list_pq_payments(None, None, 10).unwrap().is_empty());
     assert_eq!(spendable(&db, account), 1);
     assert_eq!(ext_rows(&db), 0);
@@ -173,7 +183,7 @@ fn a_failed_extension_write_rolls_back_the_reservation() {
         )?;
         Ok(())
     });
-    assert!(failed.is_err());
+    assert!(is_check_failure(&failed));
     assert!(db.get_pq_payment(id).unwrap().is_some());
     assert_eq!(spendable(&db, account), 0);
     db.transactionally_with_extension::<_, _, SqliteClientError>(|db, ext| {
@@ -195,7 +205,12 @@ fn inspection_lists_current_and_historical_payments() {
             propose_in_tx(db, account, &tip)
         })
         .unwrap();
-    let envelope = db.pq_payment_envelope(id).unwrap().unwrap();
+    let envelope = db
+        .pq_payment_envelope(id)
+        .unwrap()
+        .unwrap()
+        .expose_secret()
+        .clone();
     let current = db.get_pq_payment(id).unwrap().unwrap();
     assert_eq!(current.account, account);
     assert!(current.envelope_retained);
@@ -229,7 +244,7 @@ fn inspection_lists_current_and_historical_payments() {
     assert_eq!(old.signed_tx_digest, Some(Sha256::digest([1u8]).into()));
     assert_eq!(old.txid, None);
     assert_eq!(old.expiry_height, Some(2.into()));
-    assert_eq!(db.pq_payment_envelope(historical).unwrap(), None);
+    assert!(db.pq_payment_envelope(historical).unwrap().is_none());
 
     // Both are listed, page by page, and the account filter applies.
     let all = db.list_pq_payments(Some(account), None, 10).unwrap();
@@ -283,4 +298,314 @@ fn inspection_lists_current_and_historical_payments() {
             PqTransparentWalletError::UnknownPayment
         ))
     ));
+}
+
+fn open(file: &tempfile::NamedTempFile) -> Db {
+    WalletDb::for_path(file.path(), network(), test_clock(), test_rng()).unwrap()
+}
+
+#[test]
+fn an_engine_error_after_extension_and_engine_writes_rolls_back_both() {
+    let (file, mut db, account, tip, _) = funded();
+    let failed: Result<(), SqliteClientError> = db.transactionally_with_extension(|db, ext| {
+        ext.execute(
+            "INSERT INTO ext_operations (payment, note) VALUES (X'00', 'first')",
+            [],
+        )?;
+        // This reservation succeeds; the second payment finds the only coin reserved.
+        propose_in_tx(db, account, &tip)?;
+        propose_in_tx(db, account, &tip)?;
+        Ok(())
+    });
+    assert!(matches!(
+        failed,
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::InsufficientFunds
+        ))
+    ));
+    drop(db);
+    // Neither write survives, as a reopened handle shows.
+    let db = open(&file);
+    assert_eq!(ext_rows(&db), 0);
+    assert!(db.list_pq_payments(None, None, 10).unwrap().is_empty());
+    assert_eq!(spendable(&db, account), 1);
+}
+
+#[test]
+fn committed_payments_and_extension_rows_survive_reopening() {
+    let (file, mut db, account, tip, _) = funded();
+    let id = db
+        .transactionally_with_extension::<_, _, SqliteClientError>(|db, ext| {
+            let id = propose_in_tx(db, account, &tip)?;
+            ext.execute(
+                "INSERT INTO ext_operations (payment, note) VALUES (?1, 'proposed')",
+                [id],
+            )?;
+            Ok(id)
+        })
+        .unwrap();
+    drop(db);
+    let db = open(&file);
+    assert_eq!(ext_rows(&db), 1);
+    assert_eq!(
+        db.get_pq_payment(id).unwrap().unwrap().reserved_outpoints,
+        1
+    );
+}
+
+#[test]
+fn inspection_reads_one_snapshot_inside_a_caller_transaction() {
+    let (file, mut db, account, tip, _) = funded();
+    let id = db
+        .transactionally_with_extension::<_, _, SqliteClientError>(|db, _| {
+            propose_in_tx(db, account, &tip)
+        })
+        .unwrap();
+    // In WAL mode a reader's snapshot coexists with another connection's commit.
+    db.conn
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))
+        .unwrap();
+    let mut writer = open(&file);
+    db.conn.execute_batch("BEGIN").unwrap();
+    let before = db.list_pq_payments(None, None, 10).unwrap();
+    assert_eq!(before.len(), 1);
+    // Another connection cancels the payment while the reader's transaction is open.
+    assert!(writer.cancel_pq_transparent_payment(id).unwrap());
+    assert_eq!(db.list_pq_payments(None, None, 10).unwrap(), before);
+    assert_eq!(db.get_pq_payment(id).unwrap().as_ref(), before.first());
+    assert_eq!(db.pq_payment_funding(id).unwrap().transactions.len(), 1);
+    db.conn.execute_batch("COMMIT").unwrap();
+    assert!(db.get_pq_payment(id).unwrap().is_none());
+    assert!(matches!(
+        db.pq_payment_funding(id),
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::UnknownPayment
+        ))
+    ));
+}
+
+#[test]
+fn a_page_is_bounded_and_continues_after_the_cursor() {
+    let (_file, db, account, _, _) = funded();
+    let id_ref = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    let count = MAX_PQ_PAYMENT_PAGE + 5;
+    for n in 0..count {
+        let mut bytes = [0u8; 16];
+        bytes[12..].copy_from_slice(&n.to_be_bytes());
+        db.conn
+            .execute(
+                "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope)
+                 VALUES (?1, ?2, 2, X'00')",
+                params![uuid::Uuid::from_bytes(bytes), id_ref],
+            )
+            .unwrap();
+    }
+    let first = db.list_pq_payments(None, None, u32::MAX).unwrap();
+    assert_eq!(first.len(), MAX_PQ_PAYMENT_PAGE as usize);
+    let rest = db
+        .list_pq_payments(Some(account), first.last().map(|p| p.id), u32::MAX)
+        .unwrap();
+    assert_eq!(rest.len(), 5);
+    assert!(rest[0].id > first.last().unwrap().id);
+    // Expired unsigned rows are listed, with an inactive hold.
+    assert_eq!(rest[0].hold_active, Some(false));
+}
+
+/// A v5 transaction with one transparent output, which an NU8 read also accepts.
+fn v5_transaction() -> Vec<u8> {
+    use transparent::{
+        address::Script,
+        bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut},
+    };
+    use zcash_primitives::transaction::{TransactionData, TxVersion};
+    let bundle = Bundle {
+        vin: vec![TxIn::from_parts(
+            OutPoint::new([3; 32], 0),
+            Script::default(),
+            u32::MAX,
+        )],
+        vout: vec![TxOut::new(
+            Zatoshis::const_from_u64(1000),
+            transparent::address::TransparentAddress::PublicKeyHash([4; 20])
+                .script()
+                .into(),
+        )],
+        authorization: Authorized,
+    };
+    let tx = TransactionData::<zcash_primitives::transaction::Authorized>::from_parts(
+        TxVersion::V5,
+        zcash_protocol::consensus::BranchId::Nu6,
+        0,
+        12.into(),
+        Some(bundle),
+        None,
+        None,
+        None,
+    )
+    .freeze()
+    .unwrap();
+    let mut raw = vec![];
+    tx.write(&mut raw).unwrap();
+    raw
+}
+
+#[test]
+fn a_txid_is_reported_only_for_exactly_one_v7_transaction() {
+    let (_file, db, account, _, funding) = funded();
+    let id_ref = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    let valid: Vec<u8> = db
+        .conn
+        .query_row(
+            "SELECT raw FROM pq_transparent_transactions WHERE txid=?1",
+            [funding.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut trailing = valid.clone();
+    trailing.push(0);
+    let other_version = v5_transaction();
+    // An NU8 read alone would accept the v5 transaction and the trailing bytes.
+    assert!(
+        zcash_primitives::transaction::Transaction::read(
+            other_version.as_slice(),
+            zcash_protocol::consensus::BranchId::Nu8
+        )
+        .is_ok()
+    );
+    let cases: [(&[u8], Option<zcash_protocol::TxId>); 4] = [
+        (&valid, Some(funding)),
+        (&trailing, None),
+        (&other_version, None),
+        (&[1, 2, 3], None),
+    ];
+    for (n, (raw, txid)) in cases.into_iter().enumerate() {
+        let id = uuid::Uuid::from_bytes([n as u8 + 1; 16]);
+        db.conn
+            .execute(
+                "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope, signed_tx)
+                 VALUES (?1, ?2, 2, X'', ?3)",
+                params![id, id_ref, raw],
+            )
+            .unwrap();
+        let summary = db.get_pq_payment(id).unwrap().unwrap();
+        assert!(summary.signed);
+        assert_eq!(summary.txid, txid, "case {n}");
+        assert_eq!(summary.signed_tx_digest, Some(Sha256::digest(raw).into()));
+    }
+}
+
+#[test]
+fn funding_resolution_reads_the_wallets_stored_copy_mined_or_not() {
+    let (_file, mut db, account, tip, _) = funded();
+    let id = db
+        .transactionally_with_extension::<_, _, SqliteClientError>(|db, _| {
+            propose_in_tx(db, account, &tip)
+        })
+        .unwrap();
+    let id_ref = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    // A legacy funding transaction the ordinary wallet stored, and two reservations of the
+    // payment on it: one of a real output, one of an output it does not have.
+    let legacy = index_payment(&db.conn, id_ref, 2, 1_000_000, 12.into(), false);
+    let raw: Vec<u8> = db
+        .conn
+        .query_row(
+            "SELECT raw FROM pq_transparent_transactions WHERE txid=?1",
+            [legacy.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.conn
+        .execute(
+            "DELETE FROM pq_transparent_receipts WHERE txid=?1",
+            [legacy.as_ref()],
+        )
+        .unwrap();
+    db.conn
+        .execute(
+            "DELETE FROM pq_transparent_transactions WHERE txid=?1",
+            [legacy.as_ref()],
+        )
+        .unwrap();
+    let tx = zcash_primitives::transaction::Transaction::read(
+        raw.as_slice(),
+        zcash_protocol::consensus::BranchId::Nu8,
+    )
+    .unwrap();
+    wallet::put_tx_data(&db.conn, &tx, None, None, None, 12.into()).unwrap();
+    db.conn
+        .execute(
+            "UPDATE transactions SET mined_height=12 WHERE txid=?1",
+            [legacy.as_ref()],
+        )
+        .unwrap();
+    for index in [0u32, 99] {
+        db.conn
+            .execute(
+                "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+                 VALUES (?1, ?2, ?3)",
+                params![legacy.as_ref(), index, id],
+            )
+            .unwrap();
+    }
+    let txids = |db: &Db| -> Vec<zcash_protocol::TxId> {
+        let mut found: Vec<_> = db
+            .pq_payment_funding(id)
+            .unwrap()
+            .transactions
+            .iter()
+            .map(|tx| tx.txid())
+            .collect();
+        found.sort();
+        found
+    };
+    // The PQ coin's indexed copy and the legacy copy, once each though it is reserved twice,
+    // and the reservation of a missing output still resolves: the evidence is identity only.
+    let both = txids(&db);
+    assert_eq!(both.len(), 2);
+    assert!(both.contains(&legacy));
+    // A rewind clears the mined height but keeps the bytes.
+    db.conn
+        .execute(
+            "UPDATE transactions SET mined_height=NULL, block=NULL WHERE txid=?1",
+            [legacy.as_ref()],
+        )
+        .unwrap();
+    assert_eq!(txids(&db), both);
+    // The PQ request still checks its own coin against that evidence.
+    let envelope = db.pq_payment_envelope(id).unwrap().unwrap();
+    pczt::v3::Pczt::parse(envelope.expose_secret(), &network(), 13.into())
+        .unwrap()
+        .verify_spent_coins(&db.pq_payment_funding(id).unwrap().transactions)
+        .unwrap();
+    // A malformed stored copy, or one with another id, is damage rather than missing.
+    db.conn
+        .execute(
+            "UPDATE transactions SET raw=X'00' WHERE txid=?1",
+            [legacy.as_ref()],
+        )
+        .unwrap();
+    assert!(db.pq_payment_funding(id).is_err());
+    db.conn
+        .execute(
+            "UPDATE transactions SET raw=?2 WHERE txid=?1",
+            params![legacy.as_ref(), v5_transaction()],
+        )
+        .unwrap();
+    assert!(matches!(
+        db.pq_payment_funding(id),
+        Err(SqliteClientError::CorruptedData(_))
+    ));
+    // Without any stored copy the outpoints are reported missing.
+    db.conn
+        .execute("DELETE FROM transactions WHERE txid=?1", [legacy.as_ref()])
+        .unwrap();
+    let funding = db.pq_payment_funding(id).unwrap();
+    assert_eq!(funding.transactions.len(), 1);
+    assert_eq!(
+        funding.missing,
+        vec![
+            transparent::bundle::OutPoint::new(*legacy.as_ref(), 0),
+            transparent::bundle::OutPoint::new(*legacy.as_ref(), 99),
+        ]
+    );
 }

@@ -777,7 +777,11 @@ mod tx_scoped {
                 )?;
                 Ok(())
             });
-        assert!(failed.is_err());
+        assert!(matches!(
+            failed,
+            Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(ref e, _)))
+                if e.code == rusqlite::ErrorCode::ConstraintViolation
+        ));
         assert_eq!(locks(&st.wallet().db().conn), vec![(None, None)]);
         assert!(
             st.wallet()
@@ -834,7 +838,11 @@ mod tx_scoped {
                 )?;
                 Ok(())
             });
-        assert!(failed.is_err());
+        assert!(matches!(
+            failed,
+            Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(ref e, _)))
+                if e.code == rusqlite::ErrorCode::ConstraintViolation
+        ));
         let summary = st.wallet().db().get_pq_payment(id).unwrap().unwrap();
         assert!(!summary.signed);
         assert_eq!(summary.signed_tx_digest, None);
@@ -876,7 +884,7 @@ mod tx_scoped {
             Some(sha2::Sha256::digest(&raw).into())
         );
         assert_eq!(
-            summary.signed_reply_digest,
+            summary.stored_signed_envelope_digest,
             Some(sha2::Sha256::digest(&reply).into())
         );
         assert_eq!(db.list_pq_payments(None, None, 10).unwrap(), vec![summary]);

@@ -51,7 +51,7 @@ mod tx_scoped;
 #[cfg(feature = "orchard")]
 pub use selection::MAX_SHIELDED_COINS;
 #[cfg(feature = "transaction-scoped-pq")]
-pub use tx_scoped::{PqPaymentFunding, PqPaymentSummary};
+pub use tx_scoped::{MAX_PQ_PAYMENT_PAGE, PqPaymentFunding, PqPaymentSummary};
 
 /// The result of requesting a receive address.
 ///

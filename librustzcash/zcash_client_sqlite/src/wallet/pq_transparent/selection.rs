@@ -24,8 +24,20 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::consensus::{BlockHeight, NetworkConstants, Parameters};
 
+/// Caller-supplied inputs of a PQ transparent spend must all be legacy coins.
+pub(super) fn check_legacy_inputs(legacy_inputs: &[SelectedCoin]) -> Result<(), SqliteClientError> {
+    if legacy_inputs
+        .iter()
+        .any(|c| !matches!(c, SelectedCoin::Legacy { .. }))
+    {
+        return Err(PqTransparentWalletError::Payment(PaymentError::InvalidInput).into());
+    }
+    Ok(())
+}
+
 impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
-    /// [`WalletDb::propose_pq_transparent_spend`] in the caller's wallet transaction.
+    /// [`WalletDb::propose_pq_transparent_spend`] in the caller's wallet transaction, after
+    /// the caller has run [`check_legacy_inputs`].
     #[allow(clippy::too_many_arguments)]
     pub(super) fn propose_pq_transparent_spend_within(
         &mut self,
@@ -37,12 +49,6 @@ impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R
         confirmations: ConfirmationsPolicy,
         rule: &FeeRule,
     ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
-        if legacy_inputs
-            .iter()
-            .any(|c| !matches!(c, SelectedCoin::Legacy { .. }))
-        {
-            return Err(PqTransparentWalletError::Payment(PaymentError::InvalidInput).into());
-        }
         let conn = self.conn.0;
         let target = active_target(conn, self.params)?;
         let id = wallet::get_account_ref(conn, account)?.0;
@@ -81,12 +87,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         confirmations: ConfirmationsPolicy,
         rule: &FeeRule,
     ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
-        if legacy_inputs
-            .iter()
-            .any(|c| !matches!(c, SelectedCoin::Legacy { .. }))
-        {
-            return Err(PqTransparentWalletError::Payment(PaymentError::InvalidInput).into());
-        }
+        check_legacy_inputs(&legacy_inputs)?;
         self.transactionally(|db| {
             db.propose_pq_transparent_spend_within(
                 account,
