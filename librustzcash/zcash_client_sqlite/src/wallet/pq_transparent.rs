@@ -361,6 +361,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
     /// Obtains a batch from the selected signer session without holding a database lock.
     /// A wrong seed, an unexpected range or origin, or a changed key rolls back the batch.
+    ///
+    /// With the `transaction-scoped-pq` feature, each key this call newly stores that a saved
+    /// payment already pays is marked issued: a payment admitted under
+    /// `PqSenderDiscovery::IronwoodOnly` can pay one of the account's keys before the wallet
+    /// provisions it, and that receiver must never be issued as fresh. Keys already stored
+    /// before the call, including ones provisioned again, are left unchanged.
     pub fn provision_pq_transparent_keys<S: PqProvisioningSigner>(
         &mut self,
         account: AccountUuid,
@@ -421,9 +427,16 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     params![id, index, key.public_key.as_slice(), receiver.commitment().as_slice()])?;
                 if changed != 1 { return Err(PqTransparentWalletError::SignerMismatch.into()); }
             }
-            // A saved payment may already pay a key provisioned only now.
+            // A saved payment may already pay a key provisioned only now. Keys stored before
+            // this call keep their state.
             #[cfg(feature = "transaction-scoped-pq")]
-            change::issue_held_keys(conn, db.params, id, target)?;
+            change::issue_held_keys(
+                conn,
+                db.params,
+                id,
+                target,
+                watched.stored_end.index().max(range.start.index())..range.end.index(),
+            )?;
             Ok(())
         })
     }

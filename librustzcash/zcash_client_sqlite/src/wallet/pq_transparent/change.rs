@@ -94,8 +94,8 @@ pub(super) fn held_indices<P: Parameters>(
     Ok(held)
 }
 
-/// Marks as issued every key of the account that a saved payment holding its inputs at
-/// `target` pays, signed or not. Provisioning calls it, since a payment admitted under the
+/// Marks as issued every key in `new` (the indices provisioning stored just now) that a saved
+/// payment holding its inputs at `target` pays, signed or not. Provisioning calls it, since a payment admitted under the
 /// narrowed sender-discovery rule may pay one of the account's own keys before this wallet
 /// provisions it, and the receiver it exposed must then never be issued as fresh.
 #[cfg(feature = "transaction-scoped-pq")]
@@ -104,8 +104,12 @@ pub(super) fn issue_held_keys<P: Parameters>(
     params: &P,
     account: i64,
     target: BlockHeight,
+    new: std::ops::Range<u32>,
 ) -> Result<(), SqliteClientError> {
-    for index in held_indices(conn, params, account, target)? {
+    for index in held_indices(conn, params, account, target)?
+        .into_iter()
+        .filter(|index| new.contains(index))
+    {
         conn.execute(
             "UPDATE pq_transparent_keys SET issued=1 WHERE account_id=?1 AND scope=0 AND key_index=?2",
             params![account, index],
@@ -1154,6 +1158,28 @@ mod tests {
                 .query_row("SELECT count(*) FROM ext_operations", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(attempts, 0);
+        }
+
+        #[test]
+        fn reprovisioning_a_range_does_not_issue_a_key_an_unsigned_payment_holds() {
+            let mut wallet = Wallet::with_coins(&[4_000_000]);
+            let recipient = Destination::PqTransparent(wallet.receiver(9));
+            let (id, _) = wallet.propose(
+                &recipient,
+                PaymentAmount::Exact(Zatoshis::const_from_u64(1_000_000)),
+            );
+            assert!(!wallet.key_flags()[9].0);
+            // Provisioning the already-stored key 9 again changes no key state.
+            let mut signer = SeedPqSigner::new(&wallet.seed, &network(), 12.into()).unwrap();
+            let key = |n| zakura_pq_keys::PqKeyIndex::new(n).unwrap();
+            wallet
+                .db
+                .provision_pq_transparent_keys(wallet.account, &mut signer, key(9)..key(10))
+                .unwrap();
+            assert!(!wallet.key_flags()[9].0);
+            // Cancelling the payment leaves key 9 unissued, as without the feature.
+            assert!(wallet.db.cancel_pq_transparent_payment(id).unwrap());
+            assert!(!wallet.key_flags()[9].0);
         }
 
         #[test]
