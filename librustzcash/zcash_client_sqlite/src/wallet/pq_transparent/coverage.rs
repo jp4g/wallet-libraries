@@ -62,7 +62,7 @@ pub(super) fn scan_start<P: Parameters>(
     Ok(BlockHeight::from(birthday).max(activation))
 }
 
-fn wallet_matches(conn: &Connection, tip: &BlockId) -> Result<bool, SqliteClientError> {
+pub(super) fn wallet_matches(conn: &Connection, tip: &BlockId) -> Result<bool, SqliteClientError> {
     let Ok(height) = BlockHeight::try_from(tip.height) else {
         return Ok(false);
     };

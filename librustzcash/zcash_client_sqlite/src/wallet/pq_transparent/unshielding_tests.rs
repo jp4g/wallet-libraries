@@ -1021,12 +1021,227 @@ mod tx_scoped {
         let moved: Result<(Vec<u8>, ()), SqliteClientError> = db.commit_broadcast(
             id,
             &tip,
-            generation,
+            Some(generation),
+            false,
             |_, _| -> Result<(), SqliteClientError> {
                 panic!("admission must fail before the extension writes")
             },
         );
         assert!(is_incomplete(moved));
         assert_eq!(attempts(&db.conn), 1);
+    }
+
+    use crate::wallet::pq_transparent::PqSenderDiscovery;
+
+    /// A funded wallet whose account never provisioned PQ transparent keys, so it has no PQ
+    /// account state at all, and the indexed tip at the wallet's tip.
+    fn unprovisioned() -> (State, BlockId) {
+        let activation = BlockHeight::from_u32(100_000);
+        let network = LocalNetwork {
+            nu7: Some(activation),
+            nu8: Some(activation),
+            ..TestBuilder::<(), ()>::DEFAULT_NETWORK
+        };
+        let mut st = TestBuilder::new()
+            .with_network(network)
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let received = IronwoodFvk(OrchardPoolTester::test_account_fvk(&st));
+        let output = FakeCompactOutput::new(
+            &received,
+            AddressType::DefaultExternal,
+            Zatoshis::const_from_u64(NOTE),
+        );
+        let (h, _, _) = st.generate_next_block_multi(&[output]);
+        st.scan_cached_blocks(h, 1);
+        let mut tip = h;
+        for _ in 0..5 {
+            let (h, _) = st.generate_empty_block();
+            st.scan_cached_blocks(h, 1);
+            tip = h;
+        }
+        let db = st.wallet().db();
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM pq_transparent_accounts", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+        let hash = wallet::get_block_hash(&db.conn, tip).unwrap().unwrap();
+        let indexed = BlockId {
+            height: u32::from(tip).into(),
+            hash: hash.0.to_vec(),
+        };
+        (st, indexed)
+    }
+
+    /// Another wallet's PQ transparent receiver.
+    fn external(st: &State) -> Destination {
+        Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            st.network().network_type(),
+            zcash_address::unified::PqScheme::Bonsai,
+            [5; 32],
+        ))
+    }
+
+    fn propose_with(
+        st: &mut State,
+        tip: &BlockId,
+        to: &Destination,
+        discovery: PqSenderDiscovery,
+    ) -> Result<(uuid::Uuid, QuotedPayment), SqliteClientError> {
+        let account = st.test_account().unwrap().id();
+        st.wallet_mut()
+            .db_mut()
+            .propose_ironwood_payment_with_policy(
+                account,
+                tip,
+                to,
+                PaymentAmount::Exact(Zatoshis::const_from_u64(AMOUNT)),
+                ConfirmationsPolicy::MIN,
+                &FeeRule::standard(),
+                discovery,
+            )
+    }
+
+    /// Broadcast admission under the narrowed rule, writing nothing else.
+    fn narrowed_broadcast<'a>(
+        db: &'a mut WalletDb<
+            Connection,
+            LocalNetwork,
+            crate::util::testing::FixedClock,
+            zcash_client_backend::data_api::testing::TestRng,
+        >,
+        id: uuid::Uuid,
+        index: &'a mut FakeIndex,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, SqliteClientError>> + 'a {
+        async move {
+            db.pq_transparent_payment_for_broadcast_with_policy(
+                id,
+                index,
+                PqSenderDiscovery::IronwoodOnly,
+                |_, _| Ok::<_, SqliteClientError>(()),
+            )
+            .await
+            .map(|(raw, ())| raw)
+        }
+    }
+
+    #[test]
+    fn an_ironwood_only_payment_needs_no_sender_discovery_but_a_bound_tip() {
+        let (mut st, tip) = unprovisioned();
+        let to = external(&st);
+        let forked = BlockId {
+            height: tip.height,
+            hash: vec![7; 32],
+        };
+        // The methods without a policy keep requiring discovery.
+        assert!(is_incomplete(propose(&mut st, &tip, &to)));
+        assert!(is_incomplete(propose_with(
+            &mut st,
+            &tip,
+            &to,
+            PqSenderDiscovery::Complete
+        )));
+        // The narrowed rule still binds the indexed tip to the wallet's.
+        assert!(is_incomplete(propose_with(
+            &mut st,
+            &forked,
+            &to,
+            PqSenderDiscovery::IronwoodOnly
+        )));
+        assert_eq!(locks(&st.wallet().db().conn), vec![(None, None)]);
+
+        let (id, quote) =
+            propose_with(&mut st, &tip, &to, PqSenderDiscovery::IronwoodOnly).unwrap();
+        assert!(quote.pczt.transparent().inputs().is_empty());
+        assert!(quote.pczt.pq_transparent().inputs().is_empty());
+        sign_and_store(&mut st, id, &quote, &tip);
+        let db = st.wallet_mut().db_mut();
+        let stored = stored_tx(&db.conn, id);
+        // Signing touched no PQ account state.
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM pq_transparent_accounts", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let index = |tips: Vec<BlockId>| FakeIndex::new("regtest", tips);
+        // Broadcast without the policy still needs the sender's discovery.
+        assert!(
+            rt.block_on(db.pq_transparent_payment_for_broadcast_with(
+                id,
+                &mut index(vec![tip.clone(), tip.clone()])
+            ))
+            .is_err()
+        );
+        assert_eq!(recorded_spends(&db.conn), 0);
+        // The narrowed rule needs no public discovery authority: the index sees only its tip.
+        db.transparent_ledger_mode = None;
+        // An index on another fork, or whose tip moves, is still refused.
+        assert!(is_incomplete(rt.block_on(narrowed_broadcast(
+            db,
+            id,
+            &mut index(vec![forked.clone(), forked.clone()])
+        ))));
+        assert!(matches!(
+            rt.block_on(narrowed_broadcast(
+                db,
+                id,
+                &mut index(vec![tip.clone(), forked.clone()])
+            )),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::ChainChanged
+            ))
+        ));
+        assert_eq!(recorded_spends(&db.conn), 0);
+        let raw = rt
+            .block_on(narrowed_broadcast(
+                db,
+                id,
+                &mut index(vec![tip.clone(), tip.clone()]),
+            ))
+            .unwrap();
+        assert_eq!(raw, stored);
+        assert_eq!(recorded_spends(&db.conn), 1);
+    }
+
+    #[test]
+    fn a_payment_to_the_senders_own_key_still_needs_complete_discovery() {
+        let (mut st, keys, tip) = funded();
+        let own = recipient(&st, &keys);
+        // With discovery complete, the policy changes nothing.
+        let (id, _) = propose_with(&mut st, &tip, &own, PqSenderDiscovery::IronwoodOnly).unwrap();
+        assert!(
+            st.wallet_mut()
+                .db_mut()
+                .cancel_pq_transparent_payment(id)
+                .unwrap()
+        );
+        // Once coverage is stale, paying an own key is refused, and holds no note.
+        st.wallet()
+            .db()
+            .conn
+            .execute("UPDATE pq_transparent_keys SET scanned_start=NULL, scanned_height=NULL, scanned_hash=NULL", [])
+            .unwrap();
+        assert!(is_incomplete(propose_with(
+            &mut st,
+            &tip,
+            &own,
+            PqSenderDiscovery::IronwoodOnly
+        )));
+        assert_eq!(locks(&st.wallet().db().conn), vec![(None, None)]);
+        // Another wallet's receiver is still payable.
+        let to = external(&st);
+        propose_with(&mut st, &tip, &to, PqSenderDiscovery::IronwoodOnly).unwrap();
     }
 }

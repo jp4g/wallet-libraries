@@ -66,6 +66,34 @@ impl<P: Parameters + Clone, CL, R> WalletDb<SqlTransaction<'_>, &P, CL, R> {
             amount,
             confirmations,
             rule,
+            false,
+        )
+    }
+
+    /// [`WalletDb::propose_ironwood_payment_with_policy`] inside the caller's wallet
+    /// transaction. The returned proving request contains the account's full viewing key.
+    /// Any error must abort the enclosing transaction; see the [module documentation](self).
+    #[cfg(feature = "orchard")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_ironwood_payment_with_policy_in_tx(
+        &mut self,
+        account: AccountUuid,
+        indexed_tip: &BlockId,
+        recipient: &Destination,
+        amount: PaymentAmount,
+        confirmations: ConfirmationsPolicy,
+        rule: &FeeRule,
+        discovery: PqSenderDiscovery,
+    ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
+        super::notes::check_ironwood_recipient(recipient)?;
+        self.propose_ironwood_payment_within(
+            account,
+            indexed_tip,
+            recipient,
+            amount,
+            confirmations,
+            rule,
+            discovery.narrowed(),
         )
     }
 
@@ -467,8 +495,32 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         F: FnOnce(&ExtensionTransaction<'_>, &PqBroadcastAdmission) -> Result<A, E>,
         E: From<SqliteClientError> + From<rusqlite::Error>,
     {
-        let (tip, generation) = self.broadcast_evidence(id, client).await?;
-        self.commit_broadcast(id, &tip, generation, record)
+        self.pq_transparent_payment_for_broadcast_with_policy(
+            id,
+            client,
+            PqSenderDiscovery::Complete,
+            record,
+        )
+        .await
+    }
+
+    /// [`Self::pq_transparent_payment_for_broadcast_with_extension`] under a sender-discovery
+    /// policy. See [`PqSenderDiscovery::IronwoodOnly`]. Pass `|_, _| Ok(())` as `record` to
+    /// write nothing else.
+    pub async fn pq_transparent_payment_for_broadcast_with_policy<F, A, E>(
+        &mut self,
+        id: Uuid,
+        client: &mut impl PqIndex,
+        discovery: PqSenderDiscovery,
+        record: F,
+    ) -> Result<(Vec<u8>, A), E>
+    where
+        F: FnOnce(&ExtensionTransaction<'_>, &PqBroadcastAdmission) -> Result<A, E>,
+        E: From<SqliteClientError> + From<rusqlite::Error>,
+    {
+        let narrowed = discovery.narrowed();
+        let (tip, generation) = self.broadcast_evidence(id, client, narrowed).await?;
+        self.commit_broadcast(id, &tip, generation, narrowed, record)
     }
 
     /// The final, transactional step of broadcast admission.
@@ -476,7 +528,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         &mut self,
         id: Uuid,
         tip: &BlockId,
-        generation: u64,
+        generation: Option<u64>,
+        narrowed: bool,
         record: F,
     ) -> Result<(Vec<u8>, A), E>
     where
@@ -485,8 +538,10 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     {
         self.transactionally_with_extension(|db, ext| {
             // Another wallet handle may have changed the policy while the RPCs were in flight.
-            super::discovery::check_public_dispatch(db.conn.0, generation)?;
-            let (_, raw) = db.broadcast_candidate_within(id, tip, true)?;
+            if let Some(generation) = generation {
+                super::discovery::check_public_dispatch(db.conn.0, generation)?;
+            }
+            let (_, raw) = db.broadcast_candidate_within(id, tip, true, narrowed)?;
             let tx = Transaction::read(raw.as_slice(), BranchId::Nu8)
                 .map_err(SqliteClientError::from)?;
             let admission = PqBroadcastAdmission {
@@ -497,6 +552,59 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             };
             let recorded = record(ext, &admission)?;
             Ok((raw, recorded))
+        })
+    }
+}
+
+/// How much of the sender's PQ transparent discovery a payment must have completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PqSenderDiscovery {
+    /// Complete discovery of the sending account at the indexed tip, as the methods without a
+    /// policy require.
+    Complete,
+    /// Complete discovery only if the payment has legacy or PQ transparent inputs, or an
+    /// output paying one of the sending account's own PQ keys. Otherwise, for a payment that
+    /// spends Ironwood notes with Ironwood change, the indexed tip is still bound to the
+    /// wallet's chain tip and the destination, note ownership, note locks and anchor are
+    /// checked as usual, but the account needs no PQ coverage, nor any PQ account state.
+    /// Broadcast admission of such a payment sends the index only server-info and
+    /// latest-block requests, so it also needs no public discovery authority.
+    IronwoodOnly,
+}
+
+impl PqSenderDiscovery {
+    fn narrowed(self) -> bool {
+        matches!(self, PqSenderDiscovery::IronwoodOnly)
+    }
+}
+
+impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
+    /// [`WalletDb::propose_ironwood_payment`] under a sender-discovery policy. See
+    /// [`PqSenderDiscovery::IronwoodOnly`]. The returned proving request contains the
+    /// account's full viewing key.
+    #[cfg(feature = "orchard")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_ironwood_payment_with_policy(
+        &mut self,
+        account: AccountUuid,
+        indexed_tip: &BlockId,
+        recipient: &Destination,
+        amount: PaymentAmount,
+        confirmations: ConfirmationsPolicy,
+        rule: &FeeRule,
+        discovery: PqSenderDiscovery,
+    ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
+        super::notes::check_ironwood_recipient(recipient)?;
+        self.transactionally(|db| {
+            db.propose_ironwood_payment_within(
+                account,
+                indexed_tip,
+                recipient,
+                amount,
+                confirmations,
+                rule,
+                discovery.narrowed(),
+            )
         })
     }
 }

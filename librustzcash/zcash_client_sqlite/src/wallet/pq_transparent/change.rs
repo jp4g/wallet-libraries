@@ -14,7 +14,7 @@ use transparent::pq::ParameterSet;
 use zcash_primitives::transaction::v7::PqTxOut;
 
 /// The indices of the account's keys that the outputs of `payment` pay.
-fn own_outputs(
+pub(super) fn own_outputs(
     conn: &Connection,
     account: i64,
     payment: &Pczt,

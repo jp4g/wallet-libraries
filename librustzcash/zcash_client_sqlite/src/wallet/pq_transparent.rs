@@ -53,6 +53,7 @@ pub use selection::MAX_SHIELDED_COINS;
 #[cfg(feature = "transaction-scoped-pq")]
 pub use tx_scoped::{
     MAX_PQ_PAYMENT_PAGE, PqBroadcastAdmission, PqPaymentFunding, PqPaymentSummary,
+    PqSenderDiscovery,
 };
 
 /// The result of requesting a receive address.
@@ -193,6 +194,39 @@ fn checked_discovery<P: Parameters>(
         return Err(PqTransparentWalletError::DiscoveryIncomplete.into());
     }
     Ok(())
+}
+
+/// Binds the caller's indexed tip to the wallet's chain tip without requiring PQ account
+/// coverage: the tip must be the block below `target`, and the wallet's own block there,
+/// if it has one, must be the same.
+fn checked_tip(
+    conn: &Connection,
+    target: BlockHeight,
+    tip: &zcash_client_backend::proto::service::BlockId,
+) -> Result<(), SqliteClientError> {
+    if tip.height.checked_add(1) != Some(u64::from(u32::from(target)))
+        || !coverage::wallet_matches(conn, tip)?
+    {
+        return Err(PqTransparentWalletError::DiscoveryIncomplete.into());
+    }
+    Ok(())
+}
+
+/// Whether a payment can skip the sender's PQ account coverage under the narrowed rule: it
+/// spends Ironwood notes only, so it has no legacy or PQ transparent inputs and no transparent
+/// change, and no output pays a key of the sending account. Paying one of the account's own
+/// keys still needs complete discovery, to keep a fresh key from being paid twice.
+fn ironwood_only(
+    conn: &Connection,
+    account: i64,
+    payment: &pczt::v3::Pczt,
+) -> Result<bool, SqliteClientError> {
+    Ok(payment.transparent().inputs().is_empty()
+        && payment.pq_transparent().inputs().is_empty()
+        && payment
+            .spends_ironwood_notes()
+            .map_err(|_| invalid("invalid Ironwood bundle"))?
+        && change::own_outputs(conn, account, payment)?.is_empty())
 }
 
 fn active_target<P: Parameters>(

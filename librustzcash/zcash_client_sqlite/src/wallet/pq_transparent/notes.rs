@@ -31,7 +31,7 @@ use zcash_protocol::{
     },
 };
 
-use super::{active_target, checked_discovery, invalid, proposals};
+use super::{active_target, checked_discovery, checked_tip, invalid, ironwood_only, proposals};
 use crate::{
     AccountUuid, WalletDb,
     error::{PqTransparentWalletError, SqliteClientError},
@@ -66,6 +66,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 amount,
                 confirmations,
                 rule,
+                false,
             )
         })
     }
@@ -73,7 +74,10 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
 
 impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
     /// [`WalletDb::propose_ironwood_payment`] in the caller's wallet transaction, after the
-    /// caller has run [`check_ironwood_recipient`].
+    /// caller has run [`check_ironwood_recipient`]. With `narrowed`, see
+    /// [`super::ironwood_only`]: the indexed tip is still bound to the wallet's tip, and the
+    /// sender's PQ coverage is required only if the payment pays one of its own keys.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn propose_ironwood_payment_within(
         &mut self,
         account: AccountUuid,
@@ -82,6 +86,7 @@ impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R
         amount: PaymentAmount,
         confirmations: ConfirmationsPolicy,
         rule: &FeeRule,
+        narrowed: bool,
     ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
         let db = self;
         {
@@ -89,7 +94,11 @@ impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R
             let target = active_target(conn, db.params)?;
             let id = wallet::get_account_ref(conn, account)?.0;
             let fvk = internal_fvk(conn, db.params, account)?;
-            checked_discovery(conn, id, db.params, target, indexed_tip)?;
+            if narrowed {
+                checked_tip(conn, target, indexed_tip)?;
+            } else {
+                checked_discovery(conn, id, db.params, target, indexed_tip)?;
+            }
             wallet::transparent_reservations::release_expired(conn, target)?;
             let (coins, mut outputs, anchor_height) =
                 spendable_notes(conn, db.params, account, target, confirmations, &fvk)?;
@@ -165,6 +174,10 @@ impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R
                 }
             };
             outputs.truncate(used);
+            // A payment to one of the account's own keys keeps the full requirement.
+            if narrowed && !ironwood_only(conn, id, &quote.pczt)? {
+                checked_discovery(conn, id, db.params, target, indexed_tip)?;
+            }
             let proposal = proposals::reserve(
                 conn,
                 db.params,
