@@ -1325,7 +1325,11 @@ mod tx_scoped {
         db.transparent_ledger_mode = None;
         let mut index = FakeIndex::new("regtest", vec![tip.clone(), tip.clone()]);
         let (tip_seen, generation, discovery) = rt
-            .block_on(db.broadcast_evidence(id, &mut index, true))
+            .block_on(db.broadcast_evidence(
+                id,
+                &mut index,
+                super::proposals::CandidateDiscovery::Narrowed,
+            ))
             .unwrap();
         assert_eq!(generation, None);
         assert_eq!(discovery, super::proposals::CandidateDiscovery::ExemptOnly);

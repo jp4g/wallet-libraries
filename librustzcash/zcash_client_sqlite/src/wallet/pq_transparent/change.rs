@@ -1129,7 +1129,11 @@ mod tests {
             let rt = runtime();
             let mut index = index(&wallet);
             let (tip, generation, discovery) = rt
-                .block_on(wallet.db.broadcast_evidence(id, &mut index, false))
+                .block_on(wallet.db.broadcast_evidence(
+                    id,
+                    &mut index,
+                    CandidateDiscovery::Complete,
+                ))
                 .unwrap();
             assert_eq!(discovery, CandidateDiscovery::Complete);
             assert!(generation.is_some());

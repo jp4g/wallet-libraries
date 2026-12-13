@@ -103,7 +103,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         id: Uuid,
         client: &mut impl PqIndex,
     ) -> Result<Vec<u8>, SqliteClientError> {
-        let (tip, generation, _) = self.broadcast_evidence(id, client, false).await?;
+        let (tip, generation, _) = self
+            .broadcast_evidence(id, client, CandidateDiscovery::Complete)
+            .await?;
         // Another wallet handle may have updated the account while the RPCs were in flight.
         if let Some(generation) = generation {
             super::discovery::check_public_dispatch(self.conn.borrow(), generation)?;
@@ -118,52 +120,45 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// transparent policy generation the final check must still see, and how the final check
     /// applies sender discovery.
     ///
-    /// With `narrowed`, the server-info and first latest-block requests, and the local
+    /// Under [`CandidateDiscovery::Narrowed`], the server-info and first latest-block requests, and the local
     /// candidate check, come first. A payment that [`super::ironwood_only`] then accepts needs
     /// no public discovery authority: its remaining requests are the second latest-block
     /// read. The server-info check can also read block 1 to tell test networks apart. None
     /// of these requests names an address, transaction or account. The final check must then
     /// find the payment still exempt. Any other payment acquires public discovery authority
-    /// before its funding requests, exactly as without `narrowed`.
+    /// before its funding requests, exactly as under [`CandidateDiscovery::Complete`].
     pub(super) async fn broadcast_evidence(
         &mut self,
         id: Uuid,
         client: &mut impl PqIndex,
-        narrowed: bool,
+        policy: CandidateDiscovery,
     ) -> Result<(BlockId, Option<u64>, CandidateDiscovery), SqliteClientError> {
-        let (generation, tip, candidate) = if narrowed {
-            check_index_with(client, self.params.network_type())
-                .await
-                .map_err(index)?;
-            let tip = client.latest_block().await.map_err(index)?;
-            let candidate = self.transactionally(|db| {
-                db.broadcast_candidate_within(id, &tip, false, CandidateDiscovery::Narrowed)
-            })?;
-            let generation = if candidate.exempt {
-                None
-            } else {
-                Some(super::discovery::require_public_discovery(
-                    self.conn.borrow(),
-                    self.transparent_ledger_mode,
-                )?)
-            };
-            (generation, tip, candidate)
-        } else {
+        let mut generation = None;
+        let mut authorize = |db: &Self| -> Result<(), SqliteClientError> {
+            generation = Some(super::discovery::require_public_discovery(
+                db.conn.borrow(),
+                db.transparent_ledger_mode,
+            )?);
+            Ok(())
+        };
+        match policy {
             // The funding check below sends the payment's legacy addresses and its txid to the
             // service, so it runs only where public discovery is allowed.
-            let generation = super::discovery::require_public_discovery(
-                self.conn.borrow(),
-                self.transparent_ledger_mode,
-            )?;
-            check_index_with(client, self.params.network_type())
-                .await
-                .map_err(index)?;
-            let tip = client.latest_block().await.map_err(index)?;
-            let candidate = self.transactionally(|db| {
-                db.broadcast_candidate_within(id, &tip, false, CandidateDiscovery::Complete)
-            })?;
-            (Some(generation), tip, candidate)
-        };
+            CandidateDiscovery::Complete => authorize(self)?,
+            CandidateDiscovery::Narrowed => {}
+            CandidateDiscovery::ExemptOnly => {
+                return Err(invalid("evidence is gathered under a caller's policy"));
+            }
+        }
+        check_index_with(client, self.params.network_type())
+            .await
+            .map_err(index)?;
+        let tip = client.latest_block().await.map_err(index)?;
+        let candidate =
+            self.transactionally(|db| db.broadcast_candidate_within(id, &tip, false, policy))?;
+        if policy == CandidateDiscovery::Narrowed && !candidate.exempt {
+            authorize(self)?;
+        }
         let (proposal, raw) = (&candidate.proposal, &candidate.raw);
         if !proposal.transparent().inputs().is_empty() {
             // An exempt payment has no legacy inputs.
@@ -176,10 +171,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         if client.latest_block().await.map_err(index)? != tip {
             return Err(PqTransparentWalletError::ChainChanged.into());
         }
-        let discovery = match (narrowed, candidate.exempt) {
-            (false, _) => CandidateDiscovery::Complete,
-            (true, true) => CandidateDiscovery::ExemptOnly,
-            (true, false) => CandidateDiscovery::Narrowed,
+        let discovery = match (policy, candidate.exempt) {
+            (CandidateDiscovery::Narrowed, true) => CandidateDiscovery::ExemptOnly,
+            (policy, _) => policy,
         };
         Ok((tip, generation, discovery))
     }

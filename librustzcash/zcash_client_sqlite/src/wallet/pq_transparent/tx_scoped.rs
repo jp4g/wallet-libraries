@@ -55,7 +55,7 @@ impl<P: Parameters + Clone, CL, R> WalletDb<SqlTransaction<'_>, &P, CL, R> {
             amount,
             confirmations,
             rule,
-            discovery.narrowed(),
+            discovery.policy(),
         )
     }
 
@@ -484,7 +484,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         E: From<SqliteClientError> + From<rusqlite::Error>,
     {
         let (tip, generation, candidate) = self
-            .broadcast_evidence(id, client, discovery.narrowed())
+            .broadcast_evidence(id, client, discovery.policy())
             .await?;
         self.commit_broadcast(id, &tip, generation, candidate, record)
     }
@@ -557,7 +557,11 @@ pub enum PqSenderDiscovery {
 }
 
 impl PqSenderDiscovery {
-    fn narrowed(self) -> bool {
-        matches!(self, PqSenderDiscovery::IronwoodOnly)
+    /// The engine's policy for proposal and broadcast evidence.
+    fn policy(self) -> CandidateDiscovery {
+        match self {
+            PqSenderDiscovery::Complete => CandidateDiscovery::Complete,
+            PqSenderDiscovery::IronwoodOnly => CandidateDiscovery::Narrowed,
+        }
     }
 }

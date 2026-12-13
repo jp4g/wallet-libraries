@@ -66,15 +66,18 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 amount,
                 confirmations,
                 rule,
-                false,
+                super::proposals::CandidateDiscovery::Complete,
             )
         })
     }
 }
 
+use super::proposals::CandidateDiscovery;
+
 impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
     /// [`WalletDb::propose_ironwood_payment`] in the caller's wallet transaction, after the
-    /// caller has run [`check_ironwood_recipient`]. With `narrowed`, see
+    /// caller has run [`check_ironwood_recipient`]. Under
+    /// [`CandidateDiscovery::Narrowed`], see
     /// [`super::ironwood_only`]: the indexed tip is still bound to the wallet's tip, and the
     /// sender's PQ coverage is required only if the payment pays one of its own keys.
     #[allow(clippy::too_many_arguments)]
@@ -86,8 +89,16 @@ impl<P: Parameters + Clone, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R
         amount: PaymentAmount,
         confirmations: ConfirmationsPolicy,
         rule: &FeeRule,
-        narrowed: bool,
+        discovery: CandidateDiscovery,
     ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
+        // A proposal has no evidence gathered without authority.
+        let narrowed = match discovery {
+            CandidateDiscovery::Complete => false,
+            CandidateDiscovery::Narrowed => true,
+            CandidateDiscovery::ExemptOnly => {
+                return Err(invalid("a proposal cannot be admitted as exempt only"));
+            }
+        };
         let db = self;
         {
             let conn = db.conn.0;
