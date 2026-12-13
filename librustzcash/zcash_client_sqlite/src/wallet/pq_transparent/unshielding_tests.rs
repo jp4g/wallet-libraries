@@ -811,7 +811,7 @@ mod tx_scoped {
         assert_eq!(summary.locked_notes, 1);
         assert_eq!(summary.reserved_outpoints, 0);
         assert!(summary.ironwood_anchor_height.is_some());
-        assert!(!summary.signed);
+        assert!(!summary.is_signed());
         // Notes need no transparent funding.
         let funding = db.pq_payment_funding(id).unwrap();
         assert!(funding.transactions.is_empty() && funding.missing.is_empty());
@@ -845,7 +845,7 @@ mod tx_scoped {
                 if e.code == rusqlite::ErrorCode::ConstraintViolation
         ));
         let summary = st.wallet().db().get_pq_payment(id).unwrap().unwrap();
-        assert!(!summary.signed);
+        assert!(!summary.is_signed());
         assert_eq!(summary.signed_tx_digest, None);
         assert_eq!(
             locks(&st.wallet().db().conn),
@@ -869,7 +869,7 @@ mod tx_scoped {
         let db = st.wallet().db();
         assert_eq!(ext_rows(&db.conn), 2);
         let summary = db.get_pq_payment(id).unwrap().unwrap();
-        assert!(summary.signed);
+        assert!(summary.is_signed());
         let raw: Vec<u8> = db
             .conn
             .query_row(

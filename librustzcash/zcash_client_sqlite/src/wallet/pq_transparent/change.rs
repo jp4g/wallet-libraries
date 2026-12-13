@@ -1044,7 +1044,7 @@ mod tests {
             assert!(is_check_failure(&failed));
             assert!(!wallet.key_flags()[9].0);
             let summary = wallet.db.get_pq_payment(id).unwrap().unwrap();
-            assert!(!summary.signed);
+            assert!(!summary.is_signed());
             assert_eq!(summary.stored_signed_envelope_digest, None);
 
             wallet
@@ -1059,7 +1059,7 @@ mod tests {
                 })
                 .unwrap();
             assert!(wallet.key_flags()[9].0);
-            assert!(wallet.db.get_pq_payment(id).unwrap().unwrap().signed);
+            assert!(wallet.db.get_pq_payment(id).unwrap().unwrap().is_signed());
         }
 
         #[test]

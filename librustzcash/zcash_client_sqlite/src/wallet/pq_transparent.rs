@@ -1,4 +1,34 @@
 //! Atomic provisioning and offline issuance of single-key PQ transparent receivers.
+//!
+//! # Transaction-scoped operations
+//!
+//! With the `transaction-scoped-pq` feature, each `*_in_tx` method runs the same selection,
+//! witness, expiry, locking and reservation code as its self-committing counterpart, but
+//! inside a transaction the caller opened with [`WalletDb::transactionally_with_extension`].
+//! Nothing is committed until the caller's closure returns `Ok`, so an extension write that
+//! fails after the engine reserved inputs rolls the reservation back too.
+//!
+//! An `*_in_tx` method that fails may already have written part of its effects, as its
+//! self-committing counterpart does inside its own transaction: an account import may have
+//! upgraded a viewing key, or a reservation may hold some of its outpoints. Those writes are
+//! undone only because the transaction rolls back. A caller must therefore propagate every
+//! error from these methods out of the closure, never catch it and return `Ok`. None of them
+//! offers method-level recovery inside a transaction.
+//!
+//! ```ignore
+//! let id = db.transactionally_with_extension(|db, ext| {
+//!     // `?` propagates an engine error, which rolls back everything below.
+//!     let (id, quote) = db.propose_pq_transparent_spend_in_tx(
+//!         account, &tip, vec![], &recipient, amount, confirmations, &rule,
+//!     )?;
+//!     // The extension row commits only together with the reservation.
+//!     ext.execute(
+//!         "INSERT INTO ext_operations (payment, state) VALUES (?1, 'proposed')",
+//!         [id],
+//!     )?;
+//!     Ok::<_, SqliteClientError>(id)
+//! })?;
+//! ```
 
 use std::borrow::BorrowMut;
 

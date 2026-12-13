@@ -360,9 +360,10 @@ impl<P: Parameters, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
             }
             let mut bytes = raw.as_slice();
             let tx = Transaction::read(&mut bytes, BranchId::Nu8)?;
-            let exact_v7 = bytes.is_empty()
-                && tx.version() == zcash_primitives::transaction::TxVersion::V7
-                && tx.consensus_branch_id() == BranchId::Nu8;
+            #[cfg(feature = "transaction-scoped-pq")]
+            let exact_v7 = super::tx_scoped::is_exact_v7(&tx, bytes);
+            #[cfg(not(feature = "transaction-scoped-pq"))]
+            let _ = bytes;
             let txid = tx.txid();
             check_funding(conn, db.params, account, target, &proposal, Some(txid))?;
             let spends_notes = match spends_notes {
@@ -388,7 +389,9 @@ impl<P: Parameters, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
             Ok(Candidate {
                 proposal,
                 raw,
+                #[cfg(feature = "transaction-scoped-pq")]
                 txid,
+                #[cfg(feature = "transaction-scoped-pq")]
                 exact_v7,
                 exempt,
             })
@@ -425,8 +428,10 @@ pub(super) enum CandidateDiscovery {
 pub(super) struct Candidate {
     pub(super) proposal: Pczt,
     pub(super) raw: Vec<u8>,
+    #[cfg(feature = "transaction-scoped-pq")]
     pub(super) txid: TxId,
     /// Whether `raw` is exactly one NU8 v7 transaction with nothing after it.
+    #[cfg(feature = "transaction-scoped-pq")]
     pub(super) exact_v7: bool,
     /// Whether the narrowed rule exempted the payment from sender discovery.
     pub(super) exempt: bool,

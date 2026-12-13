@@ -213,12 +213,12 @@ fn inspection_lists_current_and_historical_payments() {
         .clone();
     let current = db.get_pq_payment(id).unwrap().unwrap();
     assert_eq!(current.account, account);
-    assert!(current.envelope_retained);
+    assert!(current.has_envelope());
     assert_eq!(
         current.envelope_digest,
         Some(<[u8; 32]>::from(Sha256::digest(&envelope)))
     );
-    assert!(!current.signed);
+    assert!(!current.is_signed());
     assert_eq!(current.signed_tx_digest, None);
     assert_eq!(current.txid, None);
     assert_eq!(current.reserved_outpoints, 1);
@@ -238,8 +238,8 @@ fn inspection_lists_current_and_historical_payments() {
         )
         .unwrap();
     let old = db.get_pq_payment(historical).unwrap().unwrap();
-    assert!(old.signed);
-    assert!(!old.envelope_retained);
+    assert!(old.is_signed());
+    assert!(!old.has_envelope());
     assert_eq!(old.envelope_digest, None);
     assert_eq!(old.signed_tx_digest, Some(Sha256::digest([1u8]).into()));
     assert_eq!(old.txid, None);
@@ -503,7 +503,7 @@ fn a_txid_is_reported_only_for_exactly_one_v7_transaction() {
             )
             .unwrap();
         let summary = db.get_pq_payment(id).unwrap().unwrap();
-        assert!(summary.signed);
+        assert!(summary.is_signed());
         assert_eq!(summary.txid, txid, "case {n}");
         assert_eq!(summary.signed_tx_digest, Some(Sha256::digest(raw).into()));
     }

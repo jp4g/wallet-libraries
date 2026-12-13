@@ -1,20 +1,5 @@
-//! Entry points for applications that compose PQ transparent payments with their own
-//! records in one wallet transaction, and read-only inspection of saved payments.
-//!
-//! Each `*_in_tx` method runs the same selection, witness, expiry, locking and reservation
-//! code as its self-committing counterpart, but inside a transaction the caller opened with
-//! [`WalletDb::transactionally_with_extension`]. Nothing is committed until the caller's
-//! closure returns `Ok`, so an extension write that fails after the engine reserved inputs
-//! rolls the reservation back too.
-//!
-//! # Errors abort the transaction
-//!
-//! An `*_in_tx` method that fails may already have written part of its effects, as its
-//! self-committing counterpart does inside its own transaction: an account import may have
-//! upgraded a viewing key, or a reservation may hold some of its outpoints. Those writes are
-//! undone only because the counterpart's transaction rolls back. The same holds here, so a
-//! caller must propagate every error from these methods out of the closure, never catch it
-//! and return `Ok`. None of them offers method-level recovery inside a transaction.
+//! Transaction-scoped PQ payment operations, inspection and funding resolution. See the
+//! [transaction contract](super#transaction-scoped-operations).
 
 use std::borrow::{Borrow, BorrowMut};
 
@@ -44,12 +29,12 @@ use crate::{
 
 impl<P: Parameters + Clone, CL, R> WalletDb<SqlTransaction<'_>, &P, CL, R> {
     /// [`WalletDb::propose_ironwood_payment`] inside the caller's wallet transaction, under
-    /// the sender-discovery policy `discovery`. [`PqSenderDiscovery::Complete`] admits
-    /// exactly what [`WalletDb::propose_ironwood_payment`] does.
+    /// the sender-discovery policy `discovery`. [`PqSenderDiscovery::Complete`] keeps the
+    /// sender-discovery requirement of [`WalletDb::propose_ironwood_payment`].
     ///
     /// The returned proving request contains the account's full viewing key. Share it only
     /// with a trusted prover. Any error must abort the enclosing transaction; see the
-    /// [module documentation](self).
+    /// [transaction contract](super#transaction-scoped-operations).
     #[cfg(feature = "orchard")]
     #[allow(clippy::too_many_arguments)]
     pub fn propose_ironwood_payment_in_tx(
@@ -75,7 +60,7 @@ impl<P: Parameters + Clone, CL, R> WalletDb<SqlTransaction<'_>, &P, CL, R> {
     }
 
     /// [`WalletDb::propose_pq_transparent_spend`] inside the caller's wallet transaction.
-    /// Any error must abort the enclosing transaction; see the [module documentation](self).
+    /// Any error must abort the enclosing transaction; see the [transaction contract](super#transaction-scoped-operations).
     #[allow(clippy::too_many_arguments)]
     pub fn propose_pq_transparent_spend_in_tx(
         &mut self,
@@ -103,7 +88,7 @@ impl<P: Parameters + Clone, CL, R> WalletDb<SqlTransaction<'_>, &P, CL, R> {
 impl<P: Parameters, CL, R> WalletDb<SqlTransaction<'_>, &P, CL, R> {
     /// [`WalletDb::store_signed_pq_transparent_payment`] inside the caller's wallet
     /// transaction. Do expensive proving before opening the transaction. Any error must abort
-    /// the enclosing transaction; see the [module documentation](self).
+    /// the enclosing transaction; see the [transaction contract](super#transaction-scoped-operations).
     pub fn store_signed_pq_transparent_payment_in_tx(
         &mut self,
         id: Uuid,
@@ -114,8 +99,10 @@ impl<P: Parameters, CL, R> WalletDb<SqlTransaction<'_>, &P, CL, R> {
     }
 
     /// [`WalletDb::cancel_pq_transparent_payment`] inside the caller's wallet transaction,
-    /// with the same caveats about signing requests that left the wallet. Any error must abort
-    /// the enclosing transaction; see the [module documentation](self).
+    /// with the same caveats about signing requests that left the wallet. Returns `Ok(false)`
+    /// both for an unknown payment and for a signed one, which stays reserved; `Ok(true)` only
+    /// when an unsigned payment was cancelled. Any error must abort
+    /// the enclosing transaction; see the [transaction contract](super#transaction-scoped-operations).
     pub fn cancel_pq_transparent_payment_in_tx(
         &mut self,
         id: Uuid,
@@ -129,7 +116,7 @@ impl<P: Parameters, CL: crate::util::Clock, R: rand_core::Rng>
 {
     /// [`WalletDb::create_account_from_new_seed`] inside the caller's wallet transaction.
     /// Any error must abort the enclosing transaction: a failed import may already have
-    /// upgraded an existing account's viewing key. See the [module documentation](self).
+    /// upgraded an existing account's viewing key. See the [transaction contract](super#transaction-scoped-operations).
     pub fn create_account_from_new_seed_in_tx(
         &mut self,
         account_name: &str,
@@ -157,15 +144,8 @@ pub struct PqPaymentSummary {
     pub account: AccountUuid,
     /// The expiry height of the signing request, or `None` for a request without one.
     pub expiry_height: Option<BlockHeight>,
-    /// Whether the wallet still holds the signing request. Use
-    /// [`WalletDb::pq_payment_envelope`] to read it.
-    pub envelope_retained: bool,
     /// SHA-256 of the stored signing request, when retained.
     pub envelope_digest: Option<[u8; 32]>,
-    /// Whether signed transaction bytes are stored. The wallet stores them only after
-    /// verifying a signed reply, but this flag reports their presence: historical or damaged
-    /// rows are not verified again here. See `txid`.
-    pub signed: bool,
     /// SHA-256 of the signed envelope that [`WalletDb::store_signed_pq_transparent_payment`]
     /// stored first, as the wallet received it. If the caller completed proving before
     /// storing, this is not the digest of an external signer's original reply.
@@ -202,12 +182,16 @@ pub struct PqPaymentFunding {
     pub missing: Vec<OutPoint>,
 }
 
+/// Whether `tx`, read from bytes that left `rest` unread, is exactly one NU8 v7 transaction.
+pub(super) fn is_exact_v7(tx: &Transaction, rest: &[u8]) -> bool {
+    rest.is_empty() && tx.version() == TxVersion::V7 && tx.consensus_branch_id() == BranchId::Nu8
+}
+
 /// The stored bytes' transaction id, if they are exactly one NU8 v7 transaction.
 pub(super) fn strict_v7_txid(raw: &[u8]) -> Option<TxId> {
     let mut bytes = raw;
     let tx = Transaction::read(&mut bytes, BranchId::Nu8).ok()?;
-    (bytes.is_empty() && tx.version() == TxVersion::V7 && tx.consensus_branch_id() == BranchId::Nu8)
-        .then(|| tx.txid())
+    is_exact_v7(&tx, bytes).then(|| tx.txid())
 }
 
 /// The page's columns. `:target_height` may be NULL when the chain tip is unknown.
@@ -240,9 +224,7 @@ fn summaries(
             id: row.get(0)?,
             account: AccountUuid::from_uuid(row.get(1)?),
             expiry_height: (expiry != 0).then(|| BlockHeight::from_u32(expiry)),
-            envelope_retained: !envelope.is_empty(),
             envelope_digest: (!envelope.is_empty()).then(|| digest(&envelope)),
-            signed: signed_tx.is_some(),
             stored_signed_envelope_digest: row.get(5)?,
             signed_tx_digest: signed_tx.as_deref().map(digest),
             txid: signed_tx.as_deref().and_then(strict_v7_txid),
@@ -345,7 +327,9 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
     /// Returns the saved signing request, in a container that does not print it. It is
     /// sensitive: an Ironwood-funded request holds the account's full viewing key. `None` if
-    /// the payment is unknown or its request was discarded.
+    /// the payment is unknown, or if it is known but its request is not retained, such as a
+    /// historical payment signed before the `pq_transparent_key_path_reset` migration. Use
+    /// [`Self::get_pq_payment`] and [`PqPaymentSummary::has_envelope`] to tell them apart.
     pub fn pq_payment_envelope(
         &self,
         id: Uuid,
@@ -370,7 +354,8 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Each transaction comes from PQ discovery's indexed copy, or else from the wallet's own
     /// stored copy, mined or not (a rewind keeps the bytes), loaded as the wallet loads any
     /// stored transaction. The result is identity-checked evidence only; see
-    /// [`PqPaymentFunding`]. Reads one snapshot.
+    /// [`PqPaymentFunding`]. Reads one snapshot. Unlike the inspection methods, which return
+    /// `None`, an unknown payment is an error: [`PqTransparentWalletError::UnknownPayment`].
     pub fn pq_payment_funding(&self, id: Uuid) -> Result<PqPaymentFunding, SqliteClientError> {
         wallet::transparent_ledger::with_read_snapshot(self.conn.borrow(), |conn| {
             let known: bool = conn.query_row(
@@ -435,6 +420,21 @@ fn retained_funding<P: Parameters>(
     }
 }
 
+impl PqPaymentSummary {
+    /// Whether the wallet still holds the signing request (`envelope_digest` is set). Use
+    /// [`WalletDb::pq_payment_envelope`] to read it.
+    pub fn has_envelope(&self) -> bool {
+        self.envelope_digest.is_some()
+    }
+
+    /// Whether signed transaction bytes are stored (`signed_tx_digest` is set). The wallet
+    /// stores them only after verifying a signed reply, but this reports their presence:
+    /// historical or damaged rows are not verified again here. See `txid`.
+    pub fn is_signed(&self) -> bool {
+        self.signed_tx_digest.is_some()
+    }
+}
+
 /// What final broadcast admission validated, handed to the caller's extension closure
 /// before the wallet commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -456,8 +456,10 @@ pub struct PqBroadcastAdmission {
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// [`WalletDb::pq_transparent_payment_for_broadcast_with`], with its final step sharing
     /// one wallet transaction with the caller's extension writes, under the sender-discovery
-    /// policy `discovery`. [`PqSenderDiscovery::Complete`] admits exactly what the method
-    /// without an extension admits.
+    /// policy `discovery`. [`PqSenderDiscovery::Complete`] keeps the sender-discovery
+    /// requirement of the method without an extension. This method additionally requires the
+    /// stored signed bytes to be exactly one NU8 v7 transaction with no trailing bytes; the
+    /// method without an extension keeps its existing behaviour.
     ///
     /// The index evidence (server info, and the tip read before and after the candidate and
     /// legacy funding checks) is gathered outside any wallet transaction by the same code as

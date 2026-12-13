@@ -23,6 +23,23 @@ and this library adheres to Rust's notion of
   Explicit receiver requests and recovery of pre-activation defaults are unchanged.
 
 ### Added
+- `transaction-scoped-pq` feature, off by default. It adds, under
+  `wallet::pq_transparent`:
+  - transaction-scoped operations that run inside a caller's
+    `WalletDb::transactionally_with_extension` transaction:
+    `propose_ironwood_payment_in_tx` (also requires `orchard`),
+    `propose_pq_transparent_spend_in_tx`, `store_signed_pq_transparent_payment_in_tx`,
+    `cancel_pq_transparent_payment_in_tx` and `create_account_from_new_seed_in_tx`;
+  - inspection of saved payments: `list_pq_payments`, `get_pq_payment`,
+    `pq_payment_envelope`, `PqPaymentSummary`, `MAX_PQ_PAYMENT_PAGE`;
+  - offline funding resolution: `pq_payment_funding`, `PqPaymentFunding`;
+  - `pq_transparent_payment_for_broadcast_with_extension`, which commits final broadcast
+    admission together with a caller callback's extension writes (`PqBroadcastAdmission`);
+  - an optional sender-discovery policy, `PqSenderDiscovery::IronwoodOnly`, that lets a
+    payment spending only Ironwood notes to another wallet's receiver proceed without the
+    sender's PQ discovery.
+  With the feature on, provisioning also marks issued any newly stored key that a saved
+  payment already pays.
 - `lightwalletd-tonic-transport` feature, on by default, gating
   `WalletDb::sync_pq_transparent_account` and
   `WalletDb::pq_transparent_payment_for_broadcast`, which take a tonic
