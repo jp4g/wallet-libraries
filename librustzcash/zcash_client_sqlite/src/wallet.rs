@@ -3232,6 +3232,16 @@ fn parse_tx<P: consensus::Parameters>(
     block_height: Option<BlockHeight>,
     expiry_height: Option<BlockHeight>,
 ) -> Result<(BlockHeight, Transaction), SqliteClientError> {
+    parse_tx_prefix(params, tx_bytes, block_height, expiry_height).map(|(h, tx, _)| (h, tx))
+}
+
+/// [`parse_tx`], also returning the bytes after the transaction.
+fn parse_tx_prefix<'a, P: consensus::Parameters>(
+    params: &P,
+    mut tx_bytes: &'a [u8],
+    block_height: Option<BlockHeight>,
+    expiry_height: Option<BlockHeight>,
+) -> Result<(BlockHeight, Transaction, &'a [u8]), SqliteClientError> {
     // We need to provide a consensus branch ID so that pre-v5 `Transaction` structs
     // (which don't commit directly to one) can store it internally.
     // - If the transaction is mined, we use the block height to get the correct one.
@@ -3244,18 +3254,18 @@ fn parse_tx<P: consensus::Parameters>(
     if let Some(height) =
         block_height.or_else(|| expiry_height.filter(|h| h > &BlockHeight::from(0)))
     {
-        Transaction::read(tx_bytes, BranchId::for_height(params, height))
-            .map(|t| (height, t))
-            .map_err(SqliteClientError::from)
+        let tx = Transaction::read(&mut tx_bytes, BranchId::for_height(params, height))?;
+        Ok((height, tx, tx_bytes))
     } else {
-        let tx = Transaction::read(tx_bytes, BranchId::Sprout).map_err(SqliteClientError::from)?;
+        let tx =
+            Transaction::read(&mut tx_bytes, BranchId::Sprout).map_err(SqliteClientError::from)?;
 
         let expiry_height = tx.expiry_height();
         if expiry_height > BlockHeight::from(0) && tx.version().has_orchard() {
             // v5 and later transactions encode their consensus branch ID, so the parse
             // above is already complete. Rebuilding them would drop the parts that
             // `from_parts` does not take (the Ironwood bundle, and the v7 fields).
-            Ok((expiry_height, tx))
+            Ok((expiry_height, tx, tx_bytes))
         } else if expiry_height > BlockHeight::from(0) {
             let tx_data = tx.into_data();
             TransactionData::from_parts(
@@ -3269,7 +3279,7 @@ fn parse_tx<P: consensus::Parameters>(
                 tx_data.orchard_bundle().cloned(),
             )
             .freeze()
-            .map(|t| (expiry_height, t))
+            .map(|t| (expiry_height, t, tx_bytes))
             .map_err(SqliteClientError::from)
         } else {
             Err(SqliteClientError::CorruptedData(
@@ -3291,6 +3301,38 @@ pub(crate) fn get_transaction<P: Parameters>(
     params: &P,
     txid: TxId,
 ) -> Result<Option<(BlockHeight, Transaction)>, SqliteClientError> {
+    load_transaction(conn, params, txid, parse_tx)
+}
+
+/// [`get_transaction`], refusing stored bytes that continue after the transaction.
+#[cfg(feature = "transaction-scoped-pq")]
+pub(crate) fn get_transaction_exact<P: Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+    txid: TxId,
+) -> Result<Option<(BlockHeight, Transaction)>, SqliteClientError> {
+    load_transaction(conn, params, txid, |params, bytes, mined, expiry| {
+        let (height, tx, rest) = parse_tx_prefix(params, bytes, mined, expiry)?;
+        if !rest.is_empty() {
+            return Err(SqliteClientError::CorruptedData(
+                "stored transaction has trailing bytes".to_string(),
+            ));
+        }
+        Ok((height, tx))
+    })
+}
+
+fn load_transaction<P: Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+    txid: TxId,
+    parse: impl FnOnce(
+        &P,
+        &[u8],
+        Option<BlockHeight>,
+        Option<BlockHeight>,
+    ) -> Result<(BlockHeight, Transaction), SqliteClientError>,
+) -> Result<Option<(BlockHeight, Transaction)>, SqliteClientError> {
     conn.query_row(
         "SELECT raw, mined_height, expiry_height FROM transactions
         WHERE txid = ?",
@@ -3306,7 +3348,7 @@ pub(crate) fn get_transaction<P: Parameters>(
         },
     )
     .optional()?
-    .and_then(|(t_opt, b, e)| t_opt.as_ref().map(|t| parse_tx(params, t, b, e)))
+    .and_then(|(t_opt, b, e)| t_opt.as_ref().map(|t| parse(params, t, b, e)))
     .transpose()
 }
 

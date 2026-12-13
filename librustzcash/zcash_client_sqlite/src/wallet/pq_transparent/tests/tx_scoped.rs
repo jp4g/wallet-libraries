@@ -571,6 +571,28 @@ fn funding_resolution_reads_the_wallets_stored_copy_mined_or_not() {
         )
         .unwrap();
     assert_eq!(txids(&db), both);
+    // A stored copy with bytes after the transaction is damage, mined or retained unmined.
+    let mut trailing = raw.clone();
+    trailing.push(0);
+    for mined in [Some(12u32), None] {
+        db.conn
+            .execute(
+                "UPDATE transactions SET raw=?2, mined_height=?3 WHERE txid=?1",
+                params![legacy.as_ref(), &trailing, mined],
+            )
+            .unwrap();
+        assert!(matches!(
+            db.pq_payment_funding(id),
+            Err(SqliteClientError::CorruptedData(_))
+        ));
+    }
+    db.conn
+        .execute(
+            "UPDATE transactions SET raw=?2, mined_height=NULL WHERE txid=?1",
+            params![legacy.as_ref(), &raw],
+        )
+        .unwrap();
+    assert_eq!(txids(&db), both);
     // The PQ request still checks its own coin against that evidence.
     let envelope = db.pq_payment_envelope(id).unwrap().unwrap();
     pczt::v3::Pczt::parse(envelope.expose_secret(), &network(), 13.into())
